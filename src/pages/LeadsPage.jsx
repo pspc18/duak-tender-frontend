@@ -113,7 +113,7 @@ const config = {
     approvalStatus: "pending",
   },
   list: {
-    title: "Lead List",
+    title: "Test List",
     description: "Approved and verified leads available in your hierarchy.",
     approvalStatus: "",
   },
