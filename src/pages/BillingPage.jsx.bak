@@ -1,0 +1,2576 @@
+import { useEffect, useMemo, useState } from 'react'
+import {
+  FileText,
+  Plus,
+  RotateCcw,
+  Search,
+  CheckCircle2,
+  Clock,
+  AlertCircle,
+  Receipt,
+  RotateCcw as ReturnIcon,
+  BookOpen,
+  QrCode,
+  DollarSign,
+  Printer,
+  ChevronDown,
+  Layers,
+  ShieldCheck,
+  Building2,
+  User,
+  ArrowUpRight,
+  ArrowDownLeft,
+  X,
+  CreditCard,
+  Trash2,
+  Calendar,
+  Percent,
+  Tag,
+  Check,
+  Copy,
+  Wallet,
+  ArrowRight,
+  Pencil,
+  Lock,
+  XCircle
+} from 'lucide-react'
+import { api } from '../api/client'
+import { useAuth } from '../auth/AuthContext'
+import { useSearchParams } from 'react-router-dom'
+import Modal from '../components/Modal'
+import HierarchyUserSelect from '../components/HierarchyUserSelect'
+import ParentSelect from '../components/ParentSelect'
+import ClientSelect from '../components/ClientSelect'
+
+export default function BillingPage() {
+  useEffect(() => {
+    document.title = "Billing & Invoices | Duak Energy Pvt Ltd";
+  }, []);
+
+  const { user, can } = useAuth()
+
+  // Active Tab synchronized with URL search params (?tab=sales|purchases|credit_notes|ledger)
+  const [searchParams, setSearchParams] = useSearchParams()
+  const rawTab = searchParams.get('tab')
+  const activeTab = (rawTab && ['sales', 'purchases', 'credit_notes', 'ledger'].includes(rawTab)) ? rawTab : 'sales'
+
+  const handleTabChange = (newTab) => {
+    setSearchParams(prev => {
+      const next = new URLSearchParams(prev)
+      if (newTab === 'sales') {
+        next.delete('tab')
+      } else {
+        next.set('tab', newTab)
+      }
+      return next
+    }, { replace: true })
+  }
+
+  // Data States
+  const [invoices, setInvoices] = useState([])
+  const [purchaseInvoices, setPurchaseInvoices] = useState([])
+  const [creditNotes, setCreditNotes] = useState([])
+  const [ledgerAccounts, setLedgerAccounts] = useState([])
+  const [ledgerSummary, setLedgerSummary] = useState({ totalReceivables: 0, totalCollected: 0, totalCreditNotes: 0, netOutstanding: 0 })
+  const [meta, setMeta] = useState({ downlineUsers: [], billingOwners: [], clients: [], products: [], nextInvoiceNo: 'INV-2026-0001', canViewAll: false })
+  const [stats, setStats] = useState({ totalInvoices: 0, totalSalesInvoiced: 0, totalCollected: 0, outstandingReceivables: 0, outstandingPayables: 0 })
+
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+
+  // Filters
+  const [search, setSearch] = useState('')
+  const [paymentStatusFilter, setPaymentStatusFilter] = useState('')
+  const [billingOwnerFilter, setBillingOwnerFilter] = useState('mine')
+  const isAdmin = user?.role?.code === 'ADMIN' || user?.role_id === 1 || user?.roleId === 1 || user?.role_code === 'ADMIN' || user?.roleCode === 'ADMIN'
+
+  // Modals
+  const [createInvoiceModalOpen, setCreateInvoiceModalOpen] = useState(false)
+  const [editingInvoiceId, setEditingInvoiceId] = useState(null)
+  const [paymentModalAccount, setPaymentModalAccount] = useState(null)
+  const [creditNoteModalInvoice, setCreditNoteModalInvoice] = useState(null)
+  const [statementModalAccount, setStatementModalAccount] = useState(null)
+  const [statementData, setStatementData] = useState(null)
+  const [loadingStatement, setLoadingStatement] = useState(false)
+  const [printInvoiceData, setPrintInvoiceData] = useState(null)
+  const [printReceiptData, setPrintReceiptData] = useState(null)
+  const [customAlert, setCustomAlert] = useState(null) // { type: 'error' | 'success' | 'info', title: '...', message: '...' }
+  const [confirmModal, setConfirmModal] = useState(null) // { title, message, confirmText, confirmStyle, onConfirm }
+
+  // Serial Selection Sub-Modal for Invoice Creation
+  const [serialPickerItemIndex, setSerialPickerItemIndex] = useState(null)
+
+  // Form States
+  const [savingInvoice, setSavingInvoice] = useState(false)
+  const [invoiceFormError, setInvoiceFormError] = useState('')
+  const [invoiceForm, setInvoiceForm] = useState({
+    buyerType: 'hierarchy_user',
+    buyerId: '',
+    invoiceDate: new Date().toISOString().split('T')[0],
+    dueDate: '',
+    discountAmount: 0,
+    notes: '',
+    termsAndConditions: '1. Goods once sold will be serviced under standard manufacturer warranty.\n2. Payment due on receipt of invoice.',
+    items: [
+      { productId: '', quantity: 1, unitPrice: 0, gstRate: 12, serialIds: [] }
+    ]
+  })
+
+  // Payment Form State (for User Account Collection)
+  const [savingPayment, setSavingPayment] = useState(false)
+  const [paymentFormError, setPaymentFormError] = useState('')
+  const [paymentForm, setPaymentForm] = useState({
+    amount: '',
+    paymentMode: 'upi',
+    transactionRef: '',
+    paymentDate: new Date().toISOString().split('T')[0],
+    notes: '',
+  })
+
+  // Credit Note Form State
+  const [savingCn, setSavingCn] = useState(false)
+  const [cnFormError, setCnFormError] = useState('')
+  const [cnForm, setCnForm] = useState({
+    reason: 'Defective / Damaged equipment returned for replacement',
+    items: []
+  })
+
+  // Load Meta Data
+  const loadMeta = async () => {
+    try {
+      const res = await api('/billing/meta')
+      if (res) {
+        setMeta({
+          downlineUsers: res.downlineUsers || [],
+          billingOwners: res.billingOwners || [],
+          clients: res.clients || [],
+          products: res.products || [],
+          nextInvoiceNo: res.nextInvoiceNo || 'INV-2026-0001',
+          selectedOwnerId: res.selectedOwnerId,
+          canViewAll: Boolean(res.canViewAll)
+        })
+      }
+      return res
+    } catch (err) {
+      console.error('Failed to load billing meta:', err)
+      return null
+    }
+  }
+
+  // Load All Billing Data in Parallel for Instant Real-Time UI & Badges
+  const loadAllData = async (showSpinner = true) => {
+    if (showSpinner) setLoading(true)
+    setError('')
+    try {
+      const salesQuery = new URLSearchParams({ mode: 'issued' })
+      if (billingOwnerFilter === 'all') salesQuery.set('scope', 'all')
+      if (billingOwnerFilter !== 'mine' && billingOwnerFilter !== 'all') salesQuery.set('user_id', billingOwnerFilter)
+      if (paymentStatusFilter) salesQuery.set('payment_status', paymentStatusFilter)
+      if (search) salesQuery.set('search', search)
+      const purchasesQuery = new URLSearchParams({ mode: 'received' })
+      if (billingOwnerFilter === 'all') purchasesQuery.set('scope', 'all')
+      if (billingOwnerFilter !== 'mine' && billingOwnerFilter !== 'all') purchasesQuery.set('user_id', billingOwnerFilter)
+      if (paymentStatusFilter) purchasesQuery.set('payment_status', paymentStatusFilter)
+      if (search) purchasesQuery.set('search', search)
+      const ledgerQuery = new URLSearchParams()
+      if (billingOwnerFilter === 'all') ledgerQuery.set('scope', 'all')
+      if (billingOwnerFilter !== 'mine' && billingOwnerFilter !== 'all') ledgerQuery.set('user_id', billingOwnerFilter)
+
+      const [salesRes, purchasesRes, cnRes, ledgerRes] = await Promise.all([
+        api(`/billing/invoices?${salesQuery.toString()}`).catch(() => ({ data: [], stats: {} })),
+        api(`/billing/invoices?${purchasesQuery.toString()}`).catch(() => ({ data: [] })),
+        api('/billing/credit-notes').catch(() => ({ data: [] })),
+        api(`/billing/ledger/accounts?${ledgerQuery.toString()}`).catch(() => ({ accounts: [], summary: {} })),
+      ])
+
+      setInvoices(salesRes.data || [])
+      setStats(salesRes.stats || {})
+      setPurchaseInvoices(purchasesRes.data || [])
+      setCreditNotes(cnRes.data || [])
+      setLedgerAccounts(ledgerRes.accounts || [])
+      setLedgerSummary(ledgerRes.summary || {})
+    } catch (err) {
+      setError(err.message || 'Failed to load billing data')
+    } finally {
+      if (showSpinner) setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    loadMeta()
+    loadAllData()
+  }, [])
+
+  useEffect(() => {
+    loadAllData(false)
+  }, [paymentStatusFilter, billingOwnerFilter])
+
+  // Open Create Invoice Modal
+  const handleOpenCreateInvoice = async () => {
+    setEditingInvoiceId(null)
+    setInvoiceFormError('')
+    try {
+      const res = await api('/billing/meta')
+      const metaData = res || { downlineUsers: [], clients: [], products: [] }
+      setMeta(metaData)
+
+      setInvoiceForm({
+        buyerType: 'hierarchy_user',
+        buyerId: '',
+        invoiceDate: new Date().toISOString().split('T')[0],
+        dueDate: '',
+        discountAmount: 0,
+        notes: '',
+        termsAndConditions: '1. Goods once sold will be serviced under standard manufacturer warranty.\n2. Payment due on receipt.',
+        items: [
+          {
+            productId: metaData.products?.length ? String(metaData.products[0].id) : '',
+            quantity: 1,
+            unitPrice: 0,
+            gstRate: metaData.products?.[0]?.gst_rate || 12,
+            serialIds: []
+          }
+        ]
+      })
+      setCreateInvoiceModalOpen(true)
+    } catch (err) {
+      console.error(err)
+      setCreateInvoiceModalOpen(true)
+    }
+  }
+
+  const handleOpenEditInvoice = async (invoice) => {
+    setInvoiceFormError('')
+    try {
+      const detail = await api(`/billing/invoices/${invoice.id}`)
+      const sellerId = detail.invoice?.seller_id
+      const metaRes = await api(`/billing/meta${sellerId ? `?user_id=${sellerId}` : ''}`).catch(() => null)
+      if (metaRes) {
+        setMeta(metaRes)
+      }
+      setInvoiceForm({
+        buyerType: detail.invoice.buyer_type,
+        buyerId: String(detail.invoice.buyer_id),
+        invoiceDate: String(detail.invoice.invoice_date || '').slice(0, 10),
+        dueDate: detail.invoice.due_date ? String(detail.invoice.due_date).slice(0, 10) : '',
+        discountAmount: Number(detail.invoice.discount_amount || 0),
+        notes: detail.invoice.notes || '',
+        termsAndConditions: detail.invoice.terms_and_conditions || '',
+        items: detail.items.map(item => ({
+          itemId: item.id,
+          productId: String(item.product_id),
+          quantity: Number(item.quantity),
+          unitPrice: Number(item.unit_price),
+          gstRate: Number(item.gst_rate),
+          serialIds: (item.serials || []).map(serial => Number(serial.serial_id || serial.id)),
+          attachedSerials: (item.serials || []).map(serial => ({
+            id: Number(serial.serial_id || serial.id),
+            serial_no: serial.serial_no,
+            pallet_no: serial.pallet_no,
+            warranty_years: serial.warranty_years,
+            isAttached: true
+          }))
+        }))
+      })
+      setEditingInvoiceId(invoice.id)
+      setCreateInvoiceModalOpen(true)
+    } catch (err) {
+      setCustomAlert({ type: 'error', title: 'Invoice Edit Error', message: err.message || 'Failed to load invoice for editing.' })
+    }
+  }
+
+  // Invoice Items Row Handlers
+  const handleAddItemRow = () => {
+    setInvoiceForm(prev => ({
+      ...prev,
+      items: [
+        ...prev.items,
+        { productId: meta.products.length ? String(meta.products[0].id) : '', quantity: 1, unitPrice: 0, gstRate: 12, serialIds: [] }
+      ]
+    }))
+  }
+
+  const handleRemoveItemRow = (idx) => {
+    setInvoiceForm(prev => ({
+      ...prev,
+      items: prev.items.filter((_, i) => i !== idx)
+    }))
+  }
+
+  const handleItemChange = (idx, field, val) => {
+    setInvoiceForm(prev => {
+      const nextItems = [...prev.items]
+      nextItems[idx] = { ...nextItems[idx], [field]: val }
+
+      if (field === 'productId') {
+        const prod = meta.products.find(p => String(p.id) === String(val))
+        if (prod) {
+          nextItems[idx].gstRate = prod.gst_rate || 12
+          nextItems[idx].serialIds = []
+        }
+      }
+      return { ...prev, items: nextItems }
+    })
+  }
+
+  // Live Totals for Invoice Creator
+  const invoiceCalculations = useMemo(() => {
+    let subtotal = 0
+    let totalGst = 0
+
+    invoiceForm.items.forEach(item => {
+      const prod = meta.products.find(p => String(p.id) === String(item.productId))
+      const qty = prod?.requiresSerials ? (item.serialIds?.length || 0) : (Number(item.quantity) || 0)
+      const price = Number(item.unitPrice) || 0
+      const rate = Number(item.gstRate) || 0
+
+      const taxable = qty * price
+      const gst = (taxable * rate) / 100
+
+      subtotal += taxable
+      totalGst += gst
+    })
+
+    const discount = Number(invoiceForm.discountAmount) || 0
+    const taxableAfterDiscount = Math.max(0, subtotal - discount)
+    const grandTotal = Math.round(taxableAfterDiscount + totalGst)
+
+    return {
+      subtotal,
+      discount,
+      taxableAfterDiscount,
+      totalGst,
+      cgst: totalGst / 2,
+      sgst: totalGst / 2,
+      grandTotal
+    }
+  }, [invoiceForm.items, invoiceForm.discountAmount, meta.products])
+
+  // Save Tax Invoice
+  const handleSaveInvoice = (e) => {
+    e.preventDefault()
+    setInvoiceFormError('')
+
+    if (!invoiceForm.buyerId) {
+      setInvoiceFormError('Please select a buyer')
+      return
+    }
+
+    setConfirmModal({
+      title: editingInvoiceId ? 'Confirm Invoice Update' : 'Confirm Tax Invoice Generation',
+      message: editingInvoiceId ? `Update this invoice to ₹${invoiceCalculations.grandTotal.toLocaleString('en-IN')}? Removed equipment will be restored to the creator's stock.` : `You are about to generate Tax Invoice for ₹${invoiceCalculations.grandTotal.toLocaleString('en-IN')}. Equipment serial numbers will be transferred to the buyer. Do you wish to proceed?`,
+      confirmText: editingInvoiceId ? 'Yes, Update Invoice' : 'Yes, Generate Tax Invoice',
+      confirmStyle: {},
+      onConfirm: () => executeSaveInvoice()
+    })
+  }
+
+  const executeSaveInvoice = async () => {
+    setSavingInvoice(true)
+    setInvoiceFormError('')
+    setInvoiceFormError('')
+
+    try {
+      if (!invoiceForm.buyerId) throw new Error('Please select a buyer')
+      if (!invoiceForm.items.length) throw new Error('Invoice must contain at least 1 item')
+
+      for (let i = 0; i < invoiceForm.items.length; i++) {
+        const item = invoiceForm.items[i]
+        const prod = meta.products.find(p => String(p.id) === String(item.productId))
+        if (!prod) throw new Error(`Row #${i + 1}: Please select a product`)
+        if (prod.requiresSerials && (!item.serialIds || !item.serialIds.length)) {
+          throw new Error(`Row #${i + 1} ("${prod.name}"): Please select at least 1 serial number`)
+        }
+        if (!prod.requiresSerials && (!item.quantity || Number(item.quantity) <= 0)) {
+          throw new Error(`Row #${i + 1} ("${prod.name}"): Quantity must be greater than 0`)
+        }
+      }
+
+      const payload = {
+        buyerType: invoiceForm.buyerType,
+        buyerId: Number(invoiceForm.buyerId),
+        invoiceDate: invoiceForm.invoiceDate,
+        dueDate: invoiceForm.dueDate || undefined,
+        discountAmount: Number(invoiceForm.discountAmount) || 0,
+        notes: invoiceForm.notes.trim() || undefined,
+        termsAndConditions: invoiceForm.termsAndConditions,
+        items: invoiceForm.items.map(item => ({
+          itemId: item.itemId,
+          productId: Number(item.productId),
+          quantity: Number(item.quantity) || 1,
+          unitPrice: Number(item.unitPrice) || 0,
+          gstRate: Number(item.gstRate) || 12,
+          serialIds: item.serialIds || []
+        }))
+      }
+
+      const res = await api(editingInvoiceId ? `/billing/invoices/${editingInvoiceId}` : '/billing/invoices', {
+        method: editingInvoiceId ? 'PUT' : 'POST',
+        body: JSON.stringify(payload)
+      })
+
+      setCreateInvoiceModalOpen(false)
+      setEditingInvoiceId(null)
+      loadAllData()
+      handleOpenPrintInvoice(res.invoiceId)
+    } catch (err) {
+      setInvoiceFormError(err.message || `Failed to ${editingInvoiceId ? 'update' : 'create'} invoice`)
+    } finally {
+      setSavingInvoice(false)
+    }
+  }
+
+  // Open Printable Payment Receipt Modal
+  const handleOpenPrintReceipt = async (receiptNo) => {
+    try {
+      const res = await api(`/billing/receipts/${receiptNo}`)
+      setPrintReceiptData(res.receipt)
+    } catch (err) {
+      setCustomAlert({ type: 'error', title: 'Receipt Error', message: err.message || 'Failed to load payment receipt voucher.' })
+    }
+  }
+
+  const numberToWords = (num) => {
+    const a = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen']
+    const b = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety']
+    const n = Math.floor(num)
+    if (n === 0) return 'Zero Rupees Only'
+    const helper = (n) => {
+      if (n < 20) return a[n]
+      if (n < 100) return b[Math.floor(n / 10)] + (n % 10 !== 0 ? ' ' + a[n % 10] : '')
+      if (n < 1000) return a[Math.floor(n / 100)] + ' Hundred' + (n % 100 !== 0 ? ' and ' + helper(n % 100) : '')
+      if (n < 100000) return helper(Math.floor(n / 1000)) + ' Thousand' + (n % 1000 !== 0 ? ' ' + helper(n % 1000) : '')
+      if (n < 10000000) return helper(Math.floor(n / 100000)) + ' Lakh' + (n % 100000 !== 0 ? ' ' + helper(n % 100000) : '')
+      return helper(Math.floor(n / 10000000)) + ' Crore' + (n % 10000000 !== 0 ? ' ' + helper(n % 10000000) : '')
+    }
+    return helper(n) + ' Rupees Only'
+  }
+
+  // Open Printable Invoice View
+  const handleOpenPrintInvoice = async (invoiceId) => {
+    try {
+      const res = await api(`/billing/invoices/${invoiceId}`)
+      setPrintInvoiceData(res)
+    } catch (err) {
+      setCustomAlert({ type: 'error', title: 'Invoice Load Error', message: err.message || 'Failed to load printable tax invoice.' })
+    }
+  }
+
+  // Open Return / Credit Note Modal
+    // Open Return / Credit Note Modal
+  const handleOpenCreditNoteModal = async (invoice) => {
+    if (invoice.buyerType === 'client') {
+      setCustomAlert({
+        type: 'error',
+        title: 'Action Not Allowed',
+        message: 'Credit Notes cannot be issued for Client Invoices. Please use Cancel Invoice instead.'
+      })
+      return
+    }
+    try {
+      const res = await api(`/billing/invoices/${invoice.id}`)
+      setCreditNoteModalInvoice(res)
+      setCnFormError('')
+      setCnForm({
+        reason: 'Defective / Damaged equipment returned for warranty replacement',
+        items: res.items.map(item => ({
+          invoiceItemId: item.id,
+          productId: item.product_id,
+          productName: item.product_name,
+          unitPrice: Number(item.unitPrice || 0),
+          gstRate: Number(item.gstRate || 0),
+          maxQty: Number(item.availableReturnQuantity ?? item.quantity ?? 0),
+          requiresSerials: Boolean(item.requires_serials),
+          allSerials: (item.serials || []).map(s => ({
+            id: s.serial_id || s.id,
+            serial_no: s.serial_no,
+            isReturned: Boolean(s.isReturned),
+            returnedCreditNoteNo: s.returnedCreditNoteNo
+          })),
+          quantity: 0,
+          serialIds: []
+        }))
+      })
+    } catch (err) {
+      setCustomAlert({ type: 'error', title: 'Return Error', message: err.message || 'Failed to load invoice items for return.' })
+    }
+  }
+
+  // Credit Note Toggle Serial
+  const toggleReturnSerial = (itemIdx, serialId) => {
+    const sId = Number(serialId)
+    setCnForm(prev => {
+      const nextItems = prev.items.map((it, idx) => {
+        if (idx !== itemIdx) return it
+        const set = new Set(it.serialIds.map(Number))
+        if (set.has(sId)) set.delete(sId)
+        else set.add(sId)
+        const updatedIds = Array.from(set)
+        return {
+          ...it,
+          serialIds: updatedIds,
+          quantity: updatedIds.length
+        }
+      })
+      return { ...prev, items: nextItems }
+    })
+  }
+
+  // Quick Select All / Clear Serials for an item row (Only unreturned serials)
+  const handleSelectAllReturnSerials = (itemIdx) => {
+    setCnForm(prev => {
+      const nextItems = prev.items.map((it, idx) => {
+        if (idx !== itemIdx) return it
+        const unreturnedIds = (it.allSerials || []).filter(s => !s.isReturned).map(s => Number(s.id))
+        const isAllSelected = it.serialIds.length === unreturnedIds.length && unreturnedIds.length > 0
+        const updatedIds = isAllSelected ? [] : unreturnedIds
+        return {
+          ...it,
+          serialIds: updatedIds,
+          quantity: updatedIds.length
+        }
+      })
+      return { ...prev, items: nextItems }
+    })
+  }
+
+  // Credit Note Bulk Qty Change
+  const handleReturnQtyChange = (itemIdx, val) => {
+    setCnForm(prev => {
+      const nextItems = [...prev.items]
+      const current = nextItems[itemIdx]
+      const parsed = Math.max(0, Math.min(Number(val) || 0, current.maxQty))
+      current.quantity = parsed
+      return { ...prev, items: nextItems }
+    })
+  }
+
+  // Live Credit Note Amount Calculation
+  const cnCalculations = useMemo(() => {
+    if (!cnForm.items) return { taxable: 0, tax: 0, grandTotal: 0 }
+    let taxable = 0
+    let tax = 0
+    cnForm.items.forEach(it => {
+      const qty = it.requiresSerials ? (it.serialIds?.length || 0) : (Number(it.quantity) || 0)
+      const t = qty * Number(it.unitPrice || 0)
+      const tx = (t * Number(it.gstRate || 0)) / 100
+      taxable += t
+      tax += tx
+    })
+    return {
+      taxable,
+      tax,
+      grandTotal: Math.round(taxable + tax)
+    }
+  }, [cnForm.items])
+
+  // Submit Credit Note
+  const handleSaveCreditNote = (e) => {
+    e.preventDefault()
+    setCnFormError('')
+
+    const returnItems = cnForm.items.filter(i => (i.requiresSerials ? i.serialIds.length > 0 : Number(i.quantity) > 0))
+    if (!returnItems.length) {
+      setCnFormError('Please select at least 1 unreturned serial or item quantity to return')
+      return
+    }
+
+    setConfirmModal({
+      title: 'Confirm Goods Return & Restock',
+      message: `Are you sure you want to issue Credit Note for ₹${cnCalculations.grandTotal.toLocaleString('en-IN')} and restock ${returnItems.reduce((acc, i) => acc + (i.requiresSerials ? i.serialIds.length : Number(i.quantity)), 0)} item(s) back into your warehouse inventory?`,
+      confirmText: 'Yes, Issue Credit Note & Restock',
+      confirmStyle: { background: '#dc2626' },
+      onConfirm: () => executeSaveCreditNote()
+    })
+  }
+
+  const executeSaveCreditNote = async () => {
+    setSavingCn(true)
+    setCnFormError('')
+    setCnFormError('')
+
+    try {
+      const returnItems = cnForm.items.filter(i => (i.requiresSerials ? i.serialIds.length > 0 : Number(i.quantity) > 0))
+      if (!returnItems.length) throw new Error('Please select at least 1 item or serial number to return')
+
+      const payload = {
+        invoiceId: creditNoteModalInvoice.invoice.id,
+        reason: cnForm.reason.trim(),
+        items: returnItems.map(i => ({
+          invoiceItemId: i.invoiceItemId,
+          quantity: i.requiresSerials ? i.serialIds.length : Number(i.quantity),
+          serialIds: i.serialIds || []
+        }))
+      }
+
+      await api('/billing/credit-notes', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      })
+
+      setCreditNoteModalInvoice(null)
+      loadAllData()
+      setCustomAlert({
+        type: 'success',
+        title: 'Credit Note Issued',
+        message: 'Credit note has been issued successfully, inventory restocked, and buyer balance adjusted.'
+      })
+    } catch (err) {
+      setCnFormError(err.message || 'Failed to issue credit note')
+    } finally {
+      setSavingCn(false)
+    }
+  }
+
+  // Open Payment Modal for User Account
+  const handleOpenAccountPaymentModal = (acc) => {
+    setPaymentModalAccount(acc)
+    setPaymentFormError('')
+    setPaymentForm({
+      amount: String(acc.totalOutstanding > 0 ? acc.totalOutstanding : ''),
+      paymentMode: 'upi',
+      transactionRef: '',
+      paymentDate: new Date().toISOString().split('T')[0],
+      notes: '',
+    })
+  }
+
+  // Save Payment against User Account
+  const handleSaveAccountPayment = (e) => {
+    e.preventDefault()
+    setPaymentFormError('')
+
+    if (!paymentForm.amount || Number(paymentForm.amount) <= 0) {
+      setPaymentFormError('Please enter a valid payment amount')
+      return
+    }
+
+    setConfirmModal({
+      title: 'Confirm Payment Collection',
+      message: `Record payment receipt of ₹${Number(paymentForm.amount).toLocaleString('en-IN')} via ${paymentForm.paymentMode.toUpperCase()} from ${paymentModalAccount.buyerName}?`,
+      confirmText: 'Yes, Record Payment',
+      confirmStyle: {},
+      onConfirm: () => executeSaveAccountPayment()
+    })
+  }
+
+  const executeSaveAccountPayment = async () => {
+    setSavingPayment(true)
+    setPaymentFormError('')
+    setPaymentFormError('')
+
+    try {
+      const res = await api('/billing/ledger/collect-payment', {
+        method: 'POST',
+        body: JSON.stringify({
+          buyerType: paymentModalAccount.buyerType,
+          buyerId: paymentModalAccount.buyerId,
+          sellerId: paymentModalAccount.sellerId,
+          amount: Number(paymentForm.amount),
+          paymentMode: paymentForm.paymentMode,
+          transactionRef: paymentForm.transactionRef.trim() || undefined,
+          paymentDate: paymentForm.paymentDate,
+          notes: paymentForm.notes.trim() || undefined,
+        })
+      })
+
+      setPaymentModalAccount(null)
+      loadAllData()
+      setCustomAlert({
+        type: 'success',
+        title: 'Payment Recorded',
+        message: res.message || 'Payment voucher recorded and auto-allocated to outstanding invoices!'
+      })
+    } catch (err) {
+      setPaymentFormError(err.message || 'Failed to record payment')
+    } finally {
+      setSavingPayment(false)
+    }
+  }
+
+  // Open User Statement Modal
+  const handleOpenStatementModal = async (acc) => {
+    setStatementModalAccount(acc)
+    setLoadingStatement(true)
+    try {
+      const res = await api(`/billing/ledger/statement/${acc.buyerType}/${acc.buyerId}?seller_id=${acc.sellerId}`)
+      setStatementData(res)
+    } catch (err) {
+      setCustomAlert({ type: 'error', title: 'Statement Error', message: err.message || 'Failed to load user statement.' })
+    } finally {
+      setLoadingStatement(false)
+    }
+  }
+
+  // Cancel an Invoice
+  const handleCancelInvoice = (inv) => {
+    setConfirmModal({
+      title: 'Cancel Tax Invoice',
+      message: `Are you sure you want to cancel Tax Invoice ${inv.invoiceNo}? ${
+        inv.buyerType === 'client'
+          ? "The client's installation stage will be set back to Pending, and all equipment items will be returned to your in-stock inventory."
+          : 'All equipment items and serials transferred in this invoice will be restored back to your in-stock inventory.'
+      }`,
+      confirmText: 'Yes, Cancel Invoice',
+      confirmStyle: { background: '#dc2626', borderColor: '#b91c1c', color: '#fff' },
+      onConfirm: async () => {
+        try {
+          await api(`/billing/invoices/${inv.id}/cancel`, { method: 'POST' })
+          setCustomAlert({
+            type: 'success',
+            title: 'Invoice Cancelled',
+            message: `Invoice ${inv.invoiceNo} has been cancelled successfully. All items are back in your stock.`
+          })
+          await loadAllData()
+        } catch (err) {
+          setCustomAlert({
+            type: 'error',
+            title: 'Cancellation Failed',
+            message: err.message || 'Failed to cancel invoice.'
+          })
+        }
+      }
+    })
+  }
+
+  return (
+    <section className="page">
+      {/* Page Heading matching Theme */}
+      <div className="page-heading">
+        <div>
+          <p className="eyebrow">Financial & Equipment Billing</p>
+          <h1>Billing & Ledger</h1>
+          <p>Generate tax invoices, manage downline equipment transfers, collect payments, issue credit notes, and view ledgers.</p>
+        </div>
+        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+          <button className="secondary-button" onClick={() => loadAllData(true)} title="Refresh billing">
+            <RotateCcw size={16} />
+            Refresh
+          </button>
+          {can('billing.create') && (
+            <button className="primary-button" onClick={handleOpenCreateInvoice}>
+              <Plus size={18} />
+              Create Tax Invoice
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* KPI Stats Row matching Theme */}
+      <div className="stats-row">
+        <div className="stat">
+          <span><FileText size={20} /></span>
+          <div>
+            <strong>₹{(stats.totalSalesInvoiced || 0).toLocaleString('en-IN')}</strong>
+            <small>Total Sales Invoiced</small>
+          </div>
+        </div>
+        <div className="stat">
+          <span className="green"><CheckCircle2 size={20} /></span>
+          <div>
+            <strong>₹{(stats.totalCollected || 0).toLocaleString('en-IN')}</strong>
+            <small>Total Payments Collected</small>
+          </div>
+        </div>
+        <div className="stat">
+          <span><ReturnIcon size={20} color="#dc2626" /></span>
+          <div>
+            <strong style={{ color: (stats.totalCreditNotes || 0) > 0 ? '#dc2626' : '#64748b' }}>
+              ₹{(stats.totalCreditNotes || 0).toLocaleString('en-IN')}
+            </strong>
+            <small>Total Returns / Credit Notes</small>
+          </div>
+        </div>
+        <div className="stat">
+          <span><Clock size={20} /></span>
+          <div>
+            <strong style={{ color: (stats.outstandingReceivables || 0) > 0 ? '#dc2626' : '#15803d' }}>
+              ₹{(stats.outstandingReceivables || 0).toLocaleString('en-IN')}
+            </strong>
+            <small>Net Outstanding Receivables</small>
+          </div>
+        </div>
+      </div>
+
+      {/* Main Panel with Filter Controls and Tabs */}
+      <div className="panel">
+        {/* Navigation Tabs matching Theme */}
+        <div style={{ padding: '12px 16px 0', borderBottom: '1px solid var(--line)', background: '#fafbfc' }}>
+          <div style={{ display: 'inline-flex', background: '#f1f5f9', padding: '3px', borderRadius: '8px', gap: '4px' }}>
+            <button
+              type="button"
+              className={`product-tab-btn ${activeTab === 'sales' ? 'active' : ''}`}
+              onClick={() => handleTabChange('sales')}
+            >
+              <FileText size={14} /> Invoices Issued (Sales)
+              <span className="tab-badge">{invoices.length}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`product-tab-btn ${activeTab === 'purchases' ? 'active' : ''}`}
+              onClick={() => handleTabChange('purchases')}
+            >
+              <ArrowDownLeft size={14} /> Invoices Received (Purchases)
+              <span className="tab-badge">{purchaseInvoices.length}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`product-tab-btn ${activeTab === 'credit_notes' ? 'active' : ''}`}
+              onClick={() => handleTabChange('credit_notes')}
+            >
+              <ReturnIcon size={14} /> Returns & Credit Notes
+              <span className="tab-badge">{creditNotes.length}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`product-tab-btn ${activeTab === 'ledger' ? 'active' : ''}`}
+              onClick={() => handleTabChange('ledger')}
+            >
+              <BookOpen size={14} /> User Outstanding & Ledger
+              <span className="tab-badge">{ledgerAccounts.length}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Filter Controls (for Sales & Purchases) matching Theme */}
+        {(activeTab === 'sales' || activeTab === 'purchases') && (
+          <div className="rm-filter-panel" style={{ gridTemplateColumns: (isAdmin || meta.billingOwners.length > 1) ? '230px 180px minmax(220px, 1.4fr) auto' : '180px minmax(220px, 1.4fr) auto', position: 'relative', overflow: 'visible' }}>
+            {(isAdmin || meta.billingOwners.length > 1) && (
+              <label>
+                <span>{activeTab === 'purchases' ? 'Purchase Account' : 'Billing Owner'}</span>
+                <HierarchyUserSelect
+                  users={meta.billingOwners || []}
+                  value={billingOwnerFilter === 'mine' || billingOwnerFilter === 'all' ? '' : billingOwnerFilter}
+                  onChange={(val) => setBillingOwnerFilter(val || 'mine')}
+                  placeholder={meta.canViewAll ? 'All Accounts (or select user)' : 'My Team (Own + Downline)'}
+                  isActive={Boolean(billingOwnerFilter && billingOwnerFilter !== 'mine' && billingOwnerFilter !== 'all')}
+                />
+              </label>
+            )}
+            <label>
+              <span>Payment Status</span>
+              <select value={paymentStatusFilter} onChange={(e) => setPaymentStatusFilter(e.target.value)}>
+                <option value="">All Statuses</option>
+                <option value="unpaid">Unpaid</option>
+                <option value="partially_paid">Partially Paid</option>
+                <option value="paid">Paid</option>
+              </select>
+            </label>
+
+            <label className="rm-keyword">
+              <span>Search Invoices</span>
+              <div className="search">
+                <Search size={14} />
+                <input
+                  placeholder="Invoice #, buyer name, phone…"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && loadAllData()}
+                />
+              </div>
+            </label>
+
+            <button
+              type="button"
+              className="secondary-button rm-search-button"
+              onClick={() => { setSearch(''); setPaymentStatusFilter(''); setBillingOwnerFilter('mine'); }}
+              title="Reset filters"
+            >
+              <RotateCcw size={13} />
+              Reset
+            </button>
+          </div>
+        )}
+
+        {activeTab === 'ledger' && (isAdmin || meta.billingOwners.length > 1) && (
+          <div className="rm-filter-panel" style={{ gridTemplateColumns: 'minmax(240px, 360px) auto', justifyContent: 'start', position: 'relative', overflow: 'visible' }}>
+            <label>
+              <span>Ledger Owner</span>
+              <HierarchyUserSelect
+                users={meta.billingOwners || []}
+                value={billingOwnerFilter === 'mine' || billingOwnerFilter === 'all' ? '' : billingOwnerFilter}
+                onChange={(val) => setBillingOwnerFilter(val || 'mine')}
+                placeholder={meta.canViewAll ? 'All Accounts (or select user)' : 'My Team (Own + Downline)'}
+                isActive={Boolean(billingOwnerFilter && billingOwnerFilter !== 'mine' && billingOwnerFilter !== 'all')}
+              />
+            </label>
+            <button type="button" className="secondary-button rm-search-button" onClick={() => setBillingOwnerFilter('mine')}>
+              <RotateCcw size={13} /> Reset
+            </button>
+          </div>
+        )}
+
+        {/* TAB 1: Invoices Issued (Sales) */}
+        {activeTab === 'sales' && (
+          loading ? (
+            <div className="table-empty"><span className="spinner" /> Loading sales invoices…</div>
+          ) : invoices.length === 0 ? (
+            <div className="table-empty">No issued sales invoices found. Click "Create Tax Invoice" to generate one.</div>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th style={{ width: '45px' }}>#</th>
+                    <th>Invoice No</th>
+                    <th>Date</th>
+                    <th>Buyer (Team / Client)</th>
+                    <th>Buyer Role</th>
+                    <th>Taxable Amt</th>
+                    <th>GST Amount</th>
+                    <th>Grand Total</th>
+                    <th>Paid / Balance</th>
+                    <th>Status</th>
+                    <th className="actions-column">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {invoices.map((inv, idx) => (
+                    <tr key={inv.id} style={inv.status === 'cancelled' ? { opacity: 0.75, background: '#fafafa' } : undefined}>
+                      <td>
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            minWidth: '22px',
+                            height: '22px',
+                            padding: '0 5px',
+                            borderRadius: '4px',
+                            backgroundColor: '#f1f5f9',
+                            color: '#475569',
+                            fontSize: '11px',
+                            fontWeight: 700,
+                          }}
+                        >
+                          {idx + 1}
+                        </span>
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          style={{ background: 'none', border: 'none', color: 'var(--blue)', fontWeight: 700, cursor: 'pointer', fontFamily: 'monospace', fontSize: '12px' }}
+                          onClick={() => handleOpenPrintInvoice(inv.id)}
+                        >
+                          {inv.invoiceNo}
+                        </button>
+                      </td>
+                      <td><small className="cell-sub">{new Date(inv.invoiceDate).toLocaleDateString('en-IN')}</small></td>
+                      <td>
+                        <div className="user-cell">
+                          <div>
+                            <strong>{inv.buyerName || '—'}</strong>
+                            {inv.buyerPhone && <small className="cell-sub">{inv.buyerPhone}</small>}
+                          </div>
+                        </div>
+                      </td>
+                      <td>
+                        <span className={`role-badge ${inv.buyerType === 'client' ? 'rank-0' : 'rank-4'}`}>
+                          {inv.buyerRole || 'Downline Member'}
+                        </span>
+                      </td>
+                      <td><span style={{ fontSize: '12px', fontWeight: 600, color: '#334155' }}>₹{inv.taxableAmount.toLocaleString('en-IN')}</span></td>
+                      <td><span style={{ fontSize: '12px', color: '#64748b' }}>₹{inv.taxAmount.toLocaleString('en-IN')}</span></td>
+                      <td><strong style={{ fontSize: '13px', color: '#0f172a' }}>₹{inv.grandTotal.toLocaleString('en-IN')}</strong></td>
+                      <td>
+                        <div style={{ fontSize: '11.5px' }}>
+                          <span style={{ color: '#15803d', fontWeight: 700 }}>₹{inv.paidAmount.toLocaleString('en-IN')}</span>
+                          {inv.creditedAmount > 0 && (
+                            <span style={{ color: '#dc2626', display: 'block', fontSize: '10px', fontWeight: 700 }}>
+                              CN: -₹{inv.creditedAmount.toLocaleString('en-IN')}
+                            </span>
+                          )}
+                          {inv.balanceAmount > 0 && (
+                            <span style={{ color: '#b45309', display: 'block', fontSize: '10.5px' }}>Due: ₹{inv.balanceAmount.toLocaleString('en-IN')}</span>
+                          )}
+                        </div>
+                      </td>
+                      <td>
+                        {inv.status === 'cancelled' ? (
+                          <span className="role-badge" style={{ color: '#dc2626', background: '#fee2e2', border: '1px solid #fecaca', fontWeight: 700 }}>
+                            Cancelled
+                          </span>
+                        ) : inv.creditedAmount > 0 && inv.balanceAmount === 0 ? (
+                          <span className="role-badge" style={{ color: '#dc2626', background: '#fef2f2', border: '1px solid #fecaca', fontWeight: 700 }}>
+                            {inv.creditedAmount >= inv.grandTotal ? 'Fully Returned' : 'Returned & Cleared'}
+                          </span>
+                        ) : inv.creditedAmount > 0 && inv.balanceAmount > 0 ? (
+                          <span className="role-badge rank-3" style={{ fontWeight: 700 }}>
+                            Partially Returned
+                          </span>
+                        ) : (
+                          <span className={`role-badge ${inv.paymentStatus === 'paid' ? 'rank-4' : inv.paymentStatus === 'partially_paid' ? 'rank-3' : ''}`} style={{ color: inv.paymentStatus === 'unpaid' ? '#dc2626' : undefined, background: inv.paymentStatus === 'unpaid' ? '#fee2e2' : undefined, fontWeight: 700 }}>
+                            {inv.paymentStatus === 'paid' ? 'Paid' : inv.paymentStatus === 'partially_paid' ? 'Partially Paid' : 'Unpaid'}
+                          </span>
+                        )}
+                      </td>
+                      <td className="actions-column">
+                        <div className="row-actions">
+                          {(isAdmin || Number(inv.sellerId) === Number(user?.id)) && inv.status !== 'cancelled' && (
+                            <button type="button" className="icon-button edit-action" title="Edit Invoice" onClick={() => handleOpenEditInvoice(inv)}>
+                              <Pencil size={15} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="icon-button view-action"
+                            title="View & Print Tax Invoice"
+                            onClick={() => handleOpenPrintInvoice(inv.id)}
+                          >
+                            <Printer size={15} />
+                          </button>
+                          {can('billing.credit_note') && inv.canReturn && inv.buyerType !== 'client' && inv.status !== 'cancelled' && (
+                            <button
+                              type="button"
+                              className="icon-button delete-action"
+                              title="Issue Return / Credit Note"
+                              onClick={() => handleOpenCreditNoteModal(inv)}
+                            >
+                              <ReturnIcon size={15} />
+                            </button>
+                          )}
+                          {(isAdmin || Number(inv.sellerId) === Number(user?.id)) && inv.status !== 'cancelled' && (
+                            <button
+                              type="button"
+                              className="icon-button delete-action"
+                              title="Cancel Invoice"
+                              onClick={() => handleCancelInvoice(inv)}
+                            >
+                              <XCircle size={15} />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        )}
+
+        {/* TAB 2: Invoices Received (Purchases from Upline) */}
+        {activeTab === 'purchases' && (
+          loading ? (
+            <div className="table-empty"><span className="spinner" /> Loading purchase invoices…</div>
+          ) : purchaseInvoices.length === 0 ? (
+            <div className="table-empty">No invoices received from upline.</div>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th style={{ width: '45px' }}>#</th>
+                    <th>Invoice No</th>
+                    <th>Date</th>
+                    <th>Seller (Upline Member)</th>
+                    <th>Grand Total</th>
+                    <th>Paid Amount</th>
+                    <th>Outstanding Payable</th>
+                    <th>Status</th>
+                    <th className="actions-column">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {purchaseInvoices.map((inv, idx) => (
+                    <tr key={inv.id}>
+                      <td>
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            minWidth: '22px',
+                            height: '22px',
+                            padding: '0 5px',
+                            borderRadius: '4px',
+                            backgroundColor: '#f1f5f9',
+                            color: '#475569',
+                            fontSize: '11px',
+                            fontWeight: 700,
+                          }}
+                        >
+                          {idx + 1}
+                        </span>
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          style={{ background: 'none', border: 'none', color: 'var(--blue)', fontWeight: 700, cursor: 'pointer', fontFamily: 'monospace', fontSize: '12px' }}
+                          onClick={() => handleOpenPrintInvoice(inv.id)}
+                        >
+                          {inv.invoiceNo}
+                        </button>
+                      </td>
+                      <td><small className="cell-sub">{new Date(inv.invoiceDate).toLocaleDateString('en-IN')}</small></td>
+                      <td>
+                        <div className="user-cell">
+                          <div>
+                            <strong>{inv.sellerName}</strong>
+                            <small className="cell-sub">{inv.sellerRole} · {inv.sellerPhone}</small>
+                          </div>
+                        </div>
+                      </td>
+                      <td><strong style={{ fontSize: '13px', color: '#0f172a' }}>₹{inv.grandTotal.toLocaleString('en-IN')}</strong></td>
+                      <td><span style={{ color: '#15803d', fontWeight: 700 }}>₹{inv.paidAmount.toLocaleString('en-IN')}</span></td>
+                      <td>
+                        <span style={{ color: inv.balanceAmount > 0 ? '#dc2626' : '#15803d', fontWeight: 700 }}>
+                          ₹{inv.balanceAmount.toLocaleString('en-IN')}
+                        </span>
+                      </td>
+                      <td>
+                        <span className={`role-badge ${inv.paymentStatus === 'paid' ? 'rank-4' : inv.paymentStatus === 'partially_paid' ? 'rank-3' : ''}`} style={{ color: inv.paymentStatus === 'unpaid' ? '#dc2626' : undefined, background: inv.paymentStatus === 'unpaid' ? '#fee2e2' : undefined }}>
+                          {inv.paymentStatus}
+                        </span>
+                      </td>
+                      <td className="actions-column">
+                        <div className="row-actions">
+                          <button
+                            type="button"
+                            className="icon-button view-action"
+                            title="View & Print Tax Invoice"
+                            onClick={() => handleOpenPrintInvoice(inv.id)}
+                          >
+                            <Printer size={15} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        )}
+
+        {/* TAB 3: Returns & Credit Notes */}
+        {activeTab === 'credit_notes' && (
+          loading ? (
+            <div className="table-empty"><span className="spinner" /> Loading credit notes…</div>
+          ) : creditNotes.length === 0 ? (
+            <div className="table-empty">No returns or credit notes recorded.</div>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th style={{ width: '45px' }}>#</th>
+                    <th>Credit Note No</th>
+                    <th>Orig. Invoice No</th>
+                    <th>Issue Date</th>
+                    <th>Buyer / Client</th>
+                    <th>Credited Amount</th>
+                    <th>Reason</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {creditNotes.map((cn, idx) => (
+                    <tr key={cn.id}>
+                      <td>
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            minWidth: '22px',
+                            height: '22px',
+                            padding: '0 5px',
+                            borderRadius: '4px',
+                            backgroundColor: '#f1f5f9',
+                            color: '#475569',
+                            fontSize: '11px',
+                            fontWeight: 700,
+                          }}
+                        >
+                          {idx + 1}
+                        </span>
+                      </td>
+                      <td><code style={{ fontSize: '11.5px', color: '#dc2626', background: '#fef2f2', border: '1px solid #fecaca', padding: '2px 6px', borderRadius: '3px', fontWeight: 700 }}>{cn.credit_note_no}</code></td>
+                      <td><span style={{ fontFamily: 'monospace', fontSize: '11.5px' }}>{cn.invoice_no}</span></td>
+                      <td><small className="cell-sub">{new Date(cn.issue_date).toLocaleDateString('en-IN')}</small></td>
+                      <td><strong>{cn.buyerName}</strong></td>
+                      <td><strong style={{ color: '#dc2626', fontSize: '13px' }}>₹{cn.grandTotal.toLocaleString('en-IN')}</strong></td>
+                      <td><span style={{ fontSize: '12px', color: '#475569' }}>{cn.reason}</span></td>
+                      <td><span className="role-badge rank-4">{cn.status}</span></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        )}
+
+        {/* TAB 4: User-Wise Financial Ledger & Outstanding Accounts */}
+        {activeTab === 'ledger' && (
+          <div style={{ padding: '16px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '12px', marginBottom: '16px' }}>
+              <div style={{ background: '#f8fafc', border: '1px solid var(--line)', padding: '14px', borderRadius: '8px' }}>
+                <small style={{ color: 'var(--muted)', display: 'block', fontSize: '11px', textTransform: 'uppercase', fontWeight: 700 }}>Total Invoiced (Sales)</small>
+                <strong style={{ fontSize: '18px', color: '#0f172a', display: 'block', marginTop: '4px' }}>₹{(ledgerSummary.totalReceivables || 0).toLocaleString('en-IN')}</strong>
+              </div>
+              <div style={{ background: '#f8fafc', border: '1px solid var(--line)', padding: '14px', borderRadius: '8px' }}>
+                <small style={{ color: 'var(--muted)', display: 'block', fontSize: '11px', textTransform: 'uppercase', fontWeight: 700 }}>Total Payments Collected</small>
+                <strong style={{ fontSize: '18px', color: '#15803d', display: 'block', marginTop: '4px' }}>₹{(ledgerSummary.totalCollected || 0).toLocaleString('en-IN')}</strong>
+              </div>
+              <div style={{ background: '#f8fafc', border: '1px solid var(--line)', padding: '14px', borderRadius: '8px' }}>
+                <small style={{ color: 'var(--muted)', display: 'block', fontSize: '11px', textTransform: 'uppercase', fontWeight: 700 }}>Total Returns / Credit Notes</small>
+                <strong style={{ fontSize: '18px', color: '#dc2626', display: 'block', marginTop: '4px' }}>₹{(ledgerSummary.totalCreditNotes || 0).toLocaleString('en-IN')}</strong>
+              </div>
+              <div style={{ background: '#f8fafc', border: '1px solid var(--line)', padding: '14px', borderRadius: '8px' }}>
+                <small style={{ color: 'var(--muted)', display: 'block', fontSize: '11px', textTransform: 'uppercase', fontWeight: 700 }}>Net Outstanding Receivables</small>
+                <strong style={{ fontSize: '18px', color: (ledgerSummary.netOutstanding || 0) > 0 ? '#dc2626' : '#15803d', display: 'block', marginTop: '4px' }}>
+                  ₹{(ledgerSummary.netOutstanding || 0).toLocaleString('en-IN')}
+                </strong>
+              </div>
+            </div>
+
+            {loading ? (
+              <div className="table-empty"><span className="spinner" /> Loading user ledger accounts…</div>
+            ) : ledgerAccounts.length === 0 ? (
+              <div className="table-empty">No buyer accounts with transactions recorded yet.</div>
+            ) : (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style={{ width: '45px' }}>#</th>
+                      <th>Buyer Account</th>
+                      <th>Role / Type</th>
+                      <th>Invoices</th>
+                      <th>Total Invoiced</th>
+                      <th>Total Paid</th>
+                      <th>Credit Notes</th>
+                      <th>Outstanding Balance</th>
+                      <th style={{ width: '220px', textAlign: 'center' }}>Account Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ledgerAccounts.map((acc, idx) => (
+                      <tr key={`${acc.sellerId}_${acc.buyerType}_${acc.buyerId}`}>
+                        <td>
+                          <span
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              minWidth: '22px',
+                              height: '22px',
+                              padding: '0 5px',
+                              borderRadius: '4px',
+                              backgroundColor: '#f1f5f9',
+                              color: '#475569',
+                              fontSize: '11px',
+                              fontWeight: 700,
+                            }}
+                          >
+                            {idx + 1}
+                          </span>
+                        </td>
+                        <td>
+                          <div className="user-cell">
+                            <div>
+                              <strong>{acc.buyerName}</strong>
+                              {acc.buyerPhone && <small className="cell-sub">{acc.buyerPhone}</small>}
+                              <small className="cell-sub">Bill owner: {acc.sellerName}</small>
+                            </div>
+                          </div>
+                        </td>
+                        <td>
+                          <span className={`role-badge ${acc.buyerType === 'client' ? 'rank-0' : 'rank-4'}`}>
+                            {acc.buyerRole}
+                          </span>
+                        </td>
+                        <td><strong>{acc.totalInvoices}</strong></td>
+                        <td><span style={{ fontSize: '12.5px', fontWeight: 600 }}>₹{acc.totalInvoiced.toLocaleString('en-IN')}</span></td>
+                        <td><span style={{ fontSize: '12.5px', color: '#15803d', fontWeight: 700 }}>₹{acc.totalPaid.toLocaleString('en-IN')}</span></td>
+                        <td><span style={{ fontSize: '12.5px', color: '#dc2626' }}>₹{acc.totalCreditNotes.toLocaleString('en-IN')}</span></td>
+                        <td>
+                          <strong style={{ fontSize: '13px', color: acc.totalOutstanding > 0 ? '#dc2626' : '#15803d' }}>
+                            ₹{acc.totalOutstanding.toLocaleString('en-IN')}
+                          </strong>
+                        </td>
+                        <td style={{ textAlign: 'center' }}>
+                          <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}>
+                            {can('billing.payment') && acc.totalOutstanding > 0 && (
+                              <button
+                                type="button"
+                                className="primary-button"
+                                style={{ height: '30px', padding: '0 10px', fontSize: '11px', gap: '4px' }}
+                                onClick={() => handleOpenAccountPaymentModal(acc)}
+                                title="Collect Payment against this user account"
+                              >
+                                <DollarSign size={13} /> Collect
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              style={{ height: '30px', padding: '0 10px', fontSize: '11px', gap: '4px' }}
+                              onClick={() => handleOpenStatementModal(acc)}
+                              title="View full chronological account statement"
+                            >
+                              <BookOpen size={13} /> Statement
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* CREATE TAX INVOICE MODAL SYNCHRONIZED WITH THEME */}
+      {createInvoiceModalOpen && (
+        <Modal
+          isOpen={createInvoiceModalOpen}
+          onClose={() => !savingInvoice && setCreateInvoiceModalOpen(false)}
+          title={editingInvoiceId ? 'Edit Tax Invoice' : 'Create New Tax Invoice'}
+          width="1020px"
+        >
+          <form onSubmit={handleSaveInvoice} style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: '16px', maxHeight: '84vh', overflowY: 'auto' }}>
+            {invoiceFormError && (
+              <div className="alert error table-alert">{invoiceFormError}</div>
+            )}
+
+            {/* Section 1: Buyer & Invoicing Details */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.8px', color: '#1e293b', borderBottom: '1px solid var(--line)', paddingBottom: '6px' }}>
+                <Building2 size={15} color="var(--blue)" />
+                <span>1. Buyer & Invoice Information</span>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px' }}>
+                <label style={{ display: 'grid', gap: '5px', fontSize: '11px', fontWeight: 700, color: '#334155' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                    Buyer Type <b style={{ color: '#ef4444', fontSize: '13px' }}>*</b>
+                  </span>
+                  <select
+                    disabled={Boolean(editingInvoiceId)}
+                    value={invoiceForm.buyerType}
+                    onChange={(e) => {
+                      const bt = e.target.value
+                      setInvoiceForm({
+                        ...invoiceForm,
+                        buyerType: bt,
+                        buyerId: ''
+                      })
+                    }}
+                  >
+                    <option value="hierarchy_user">Downline Team Member (Stockist / Dealer / Installer)</option>
+                    <option value="client">End-User Client (Installation & Warranty)</option>
+                  </select>
+                </label>
+
+                <div style={{ display: 'grid', gap: '5px', fontSize: '11px', fontWeight: 700, color: '#334155' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                    Select {invoiceForm.buyerType === 'client' ? `Client Site (${meta.clients.length} available)` : `Downline Member (${meta.downlineUsers.length} available)`} <b style={{ color: '#ef4444', fontSize: '13px' }}>*</b>
+                  </span>
+                  {invoiceForm.buyerType === 'client' ? (
+                    <ClientSelect
+                      clients={meta.clients}
+                      value={invoiceForm.buyerId}
+                      disabled={Boolean(editingInvoiceId)}
+                      placeholder="-- Search & Choose Client Site (Name, Phone, City, Capacity) --"
+                      onChange={(val) => setInvoiceForm({ ...invoiceForm, buyerId: val })}
+                      selectStyle={{
+                        minHeight: '38px',
+                        height: '38px',
+                        fontSize: '12px',
+                        borderRadius: '6px',
+                        border: '1px solid #cbd5e1',
+                      }}
+                    />
+                  ) : (
+                    <ParentSelect
+                      parents={meta.downlineUsers}
+                      value={invoiceForm.buyerId}
+                      disabled={Boolean(editingInvoiceId)}
+                      placeholder="-- Search & Choose Downline Member (Name, ID, Phone, Role) --"
+                      onChange={(val) => setInvoiceForm({ ...invoiceForm, buyerId: val })}
+                      selectStyle={{
+                        minHeight: '38px',
+                        height: '38px',
+                        fontSize: '12px',
+                        borderRadius: '6px',
+                        border: '1px solid #cbd5e1',
+                      }}
+                    />
+                  )}
+                </div>
+
+                <label style={{ display: 'grid', gap: '5px', fontSize: '11px', fontWeight: 700, color: '#334155' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                    Invoice Date <b style={{ color: '#ef4444', fontSize: '13px' }}>*</b>
+                  </span>
+                  <input
+                    type="date"
+                    required
+                    value={invoiceForm.invoiceDate}
+                    onChange={(e) => setInvoiceForm({ ...invoiceForm, invoiceDate: e.target.value })}
+                  />
+                </label>
+
+                <label style={{ display: 'grid', gap: '5px', fontSize: '11px', fontWeight: 700, color: '#334155' }}>
+                  <span>Payment Due Date (Optional)</span>
+                  <input
+                    type="date"
+                    value={invoiceForm.dueDate}
+                    onChange={(e) => setInvoiceForm({ ...invoiceForm, dueDate: e.target.value })}
+                  />
+                </label>
+              </div>
+            </div>
+
+            {/* Section 2: Line Items & Equipment */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--line)', paddingBottom: '6px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.8px', color: '#1e293b' }}>
+                  <Layers size={15} color="var(--blue)" />
+                  <span>2. Equipment & Accessories Line Items ({invoiceForm.items.length})</span>
+                </div>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  style={{ padding: '4px 10px', fontSize: '11.5px', height: '28px' }}
+                  onClick={handleAddItemRow}
+                >
+                  <Plus size={13} /> Add Item Row
+                </button>
+              </div>
+
+              <div className="table-wrap" style={{ border: '1px solid var(--line)', borderRadius: '8px', overflowX: 'auto' }}>
+                <table style={{ width: '100%', minWidth: '780px', tableLayout: 'fixed' }}>
+                  <thead>
+                    <tr>
+                      <th style={{ width: '38px', textAlign: 'center' }}>#</th>
+                      <th style={{ width: '34%' }}>Product / Equipment</th>
+                      <th style={{ width: '19%' }}>Quantity / Serials</th>
+                      <th style={{ width: '16%' }}>Unit Rate (₹)</th>
+                      <th style={{ width: '13%' }}>GST Rate</th>
+                      <th style={{ width: '14%', textAlign: 'right' }}>Total (₹)</th>
+                      <th style={{ width: '38px', textAlign: 'center' }}></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {invoiceForm.items.map((item, idx) => {
+                      const prod = meta.products.find(p => String(p.id) === String(item.productId))
+                      const qty = prod?.requiresSerials ? (item.serialIds?.length || 0) : (Number(item.quantity) || 0)
+                      const price = Number(item.unitPrice) || 0
+                      const rate = Number(item.gstRate) || 0
+                      const taxable = qty * price
+                      const total = taxable + (taxable * rate) / 100
+
+                      return (
+                        <tr key={idx}>
+                          <td style={{ textAlign: 'center' }}>
+                            <span
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                minWidth: '22px',
+                                height: '22px',
+                                padding: '0 4px',
+                                borderRadius: '4px',
+                                backgroundColor: '#f1f5f9',
+                                color: '#475569',
+                                fontSize: '11px',
+                                fontWeight: 700,
+                              }}
+                            >
+                              {idx + 1}
+                            </span>
+                          </td>
+                          <td>
+                            <select
+                              required
+                              disabled={Boolean(editingInvoiceId && item.itemId)}
+                              style={{ width: '100%', height: '36px', fontSize: '12px' }}
+                              value={item.productId}
+                              onChange={(e) => handleItemChange(idx, 'productId', e.target.value)}
+                            >
+                              <option value="">-- Select Product --</option>
+                              {meta.products.map(p => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name} {p.requiresSerials ? `[🛡️ ${p.availableSerialCount} in stock]` : `[📦 Bulk - ${p.category_unit_label || 'Nos'}]`}
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                          <td>
+                            {prod?.requiresSerials ? (
+                              <button
+                                type="button"
+                                style={{
+                                  padding: '0 8px',
+                                  height: '36px',
+                                  fontSize: '11px',
+                                  fontWeight: 700,
+                                  background: item.serialIds.length > 0 ? '#f0fdf4' : '#eff6ff',
+                                  border: item.serialIds.length > 0 ? '1.5px solid #86efac' : '1.5px solid #bfdbfe',
+                                  color: item.serialIds.length > 0 ? '#15803d' : '#1d4ed8',
+                                  borderRadius: '6px',
+                                  cursor: 'pointer',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '5px',
+                                  width: '100%',
+                                  justifyContent: 'center'
+                                }}
+                                onClick={() => setSerialPickerItemIndex(idx)}
+                                title={editingInvoiceId ? "Click to modify / add / remove serials" : "Click to select serials"}
+                              >
+                                <QrCode size={13} />
+                                {item.serialIds.length > 0 ? `${item.serialIds.length} Serials Picked` : 'Pick Serials'}
+                              </button>
+                            ) : (
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                <input
+                                  type="number"
+                                  min="1"
+                                  required
+                                  style={{ width: '100%', height: '36px', fontSize: '12.5px', textAlign: 'center' }}
+                                  value={item.quantity}
+                                  onChange={(e) => handleItemChange(idx, 'quantity', e.target.value)}
+                                />
+                                <span style={{ color: '#64748b', fontSize: '11px', fontWeight: 600, minWidth: '28px' }}>{prod?.category_unit_label || 'Nos'}</span>
+                              </div>
+                            )}
+                          </td>
+                          <td>
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              required
+                              placeholder="0.00"
+                              style={{ width: '100%', height: '36px', fontSize: '12.5px', fontWeight: 600 }}
+                              value={item.unitPrice}
+                              onChange={(e) => handleItemChange(idx, 'unitPrice', e.target.value)}
+                            />
+                          </td>
+                          <td>
+                            <select
+                              style={{ width: '100%', height: '36px', fontSize: '11.5px' }}
+                              value={item.gstRate}
+                              onChange={(e) => handleItemChange(idx, 'gstRate', Number(e.target.value))}
+                            >
+                              <option value="0">0% (Nil)</option>
+                              <option value="5">5% GST</option>
+                              <option value="12">12% GST</option>
+                              <option value="18">18% GST</option>
+                              <option value="28">28% GST</option>
+                            </select>
+                          </td>
+                          <td style={{ textAlign: 'right' }}>
+                            <strong style={{ fontSize: '12.5px', color: '#0f172a' }}>
+                              ₹{total.toLocaleString('en-IN')}
+                            </strong>
+                          </td>
+                          <td style={{ textAlign: 'center' }}>
+                            {invoiceForm.items.length > 1 && (
+                              <button
+                                type="button"
+                                className="icon-button delete-action"
+                                style={{ width: '30px', height: '30px' }}
+                                title="Remove item"
+                                onClick={() => handleRemoveItemRow(idx)}
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Section 3: Terms, Notes & Summary Calculations */}
+            <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '14px' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <label style={{ display: 'grid', gap: '4px', fontSize: '11px', fontWeight: 700, color: '#334155' }}>
+                  <span>Terms & Conditions (Printed on Invoice)</span>
+                  <textarea
+                    rows={2}
+                    value={invoiceForm.termsAndConditions}
+                    onChange={(e) => setInvoiceForm({ ...invoiceForm, termsAndConditions: e.target.value })}
+                  />
+                </label>
+
+                <label style={{ display: 'grid', gap: '4px', fontSize: '11px', fontWeight: 700, color: '#334155' }}>
+                  <span>Notes / Dispatch Remarks</span>
+                  <input
+                    type="text"
+                    placeholder="e.g. Dispatched via Central Warehouse Truck #RJ-14-GA-9012"
+                    value={invoiceForm.notes}
+                    onChange={(e) => setInvoiceForm({ ...invoiceForm, notes: e.target.value })}
+                  />
+                </label>
+              </div>
+
+              {/* Summary Calculation Box */}
+              <div style={{ background: '#f8fafc', border: '1px solid var(--line)', borderRadius: '8px', padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', color: '#475569', fontWeight: 600 }}>
+                  <span>Subtotal (Taxable Value):</span>
+                  <span>₹{invoiceCalculations.subtotal.toLocaleString('en-IN')}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ color: '#475569', fontWeight: 600 }}>Trade Discount (₹):</span>
+                  <input
+                    type="number"
+                    min="0"
+                    style={{ width: '90px', padding: '2px 6px', fontSize: '11.5px', textAlign: 'right', fontWeight: 600 }}
+                    value={invoiceForm.discountAmount}
+                    onChange={(e) => setInvoiceForm({ ...invoiceForm, discountAmount: e.target.value })}
+                  />
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', color: '#475569' }}>
+                  <span>CGST:</span>
+                  <span>₹{invoiceCalculations.cgst.toLocaleString('en-IN')}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', color: '#475569' }}>
+                  <span>SGST:</span>
+                  <span>₹{invoiceCalculations.sgst.toLocaleString('en-IN')}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px solid var(--line)', paddingTop: '6px', marginTop: '2px', fontSize: '15px', fontWeight: 800, color: '#0f172a' }}>
+                  <span>Grand Total:</span>
+                  <span style={{ color: 'var(--blue)' }}>₹{invoiceCalculations.grandTotal.toLocaleString('en-IN')}</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Modal Footer Buttons */}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '8px', paddingTop: '11px', borderTop: '1px solid var(--line)' }}>
+              <button type="button" className="secondary-button" onClick={() => setCreateInvoiceModalOpen(false)} disabled={savingInvoice}>
+                Cancel
+              </button>
+              <button type="submit" className="primary-button" disabled={savingInvoice}>
+                {savingInvoice ? (editingInvoiceId ? 'Updating Invoice…' : 'Generating Tax Invoice…') : (editingInvoiceId ? 'Update Tax Invoice' : 'Generate Tax Invoice & Transfer Serials')}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {/* ISSUE RETURN & CREDIT NOTE MODAL */}
+      {creditNoteModalInvoice && (
+        <Modal
+          isOpen={Boolean(creditNoteModalInvoice)}
+          onClose={() => !savingCn && setCreditNoteModalInvoice(null)}
+          title={`Issue Credit Note: ${creditNoteModalInvoice.invoice.invoice_no}`}
+          width="780px"
+        >
+          <form onSubmit={handleSaveCreditNote} style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: '14px', maxHeight: '82vh', overflowY: 'auto' }}>
+            {cnFormError && <div className="alert error table-alert">{cnFormError}</div>}
+
+            <div style={{ background: '#f8fafc', border: '1px solid var(--line)', borderRadius: '8px', padding: '12px 16px', display: 'flex', justifyContent: 'space-between', fontSize: '12px' }}>
+              <div>
+                <span style={{ color: 'var(--muted)' }}>Buyer:</span> <strong>{creditNoteModalInvoice.invoice.buyerDisplayName}</strong>
+                <small className="cell-sub" style={{ display: 'block' }}>Invoice Total: ₹{Number(creditNoteModalInvoice.invoice.grand_total).toLocaleString('en-IN')}</small>
+              </div>
+              <div style={{ textAlign: 'right' }}>
+                <span style={{ color: 'var(--muted)' }}>Invoice Date:</span> <strong>{new Date(creditNoteModalInvoice.invoice.invoice_date).toLocaleDateString('en-IN')}</strong>
+              </div>
+            </div>
+
+            <label style={{ display: 'grid', gap: '5px', fontSize: '11px', fontWeight: 700, color: '#334155' }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                Reason for Return / Credit Note <b style={{ color: '#ef4444', fontSize: '13px' }}>*</b>
+              </span>
+              <input
+                type="text"
+                required
+                placeholder="e.g. Defective panel replaced under warranty or wrong cable length returned"
+                value={cnForm.reason}
+                onChange={(e) => setCnForm({ ...cnForm, reason: e.target.value })}
+              />
+            </label>
+
+            {/* Invoiced Items Return Selector */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <span style={{ fontSize: '11.5px', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.8px', color: '#1e293b' }}>
+                Select Invoiced Items & Serials to Restock
+              </span>
+
+              <div className="table-wrap" style={{ border: '1px solid var(--line)', borderRadius: '8px' }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Product Description</th>
+                      <th style={{ width: '90px', textAlign: 'right' }}>Rate (₹)</th>
+                      <th style={{ width: '80px', textAlign: 'center' }}>GST</th>
+                      <th style={{ minWidth: '220px' }}>Select Return Qty / Serials</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {cnForm.items.map((it, itemIdx) => (
+                      <tr key={it.invoiceItemId}>
+                        <td>
+                          <strong>{it.productName}</strong>
+                          <small className="cell-sub" style={{ display: 'block' }}>Invoiced Qty: {it.maxQty}</small>
+                        </td>
+                        <td style={{ textAlign: 'right' }}>₹{it.unitPrice.toLocaleString('en-IN')}</td>
+                        <td style={{ textAlign: 'center' }}>{it.gstRate}%</td>
+                        <td>
+                          {it.requiresSerials ? (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '2px' }}>
+                                <span style={{ fontSize: '11px', color: '#64748b', fontWeight: 600 }}>
+                                  {it.serialIds.length} of {it.allSerials.length} selected
+                                </span>
+                                <button
+                                  type="button"
+                                  className="secondary-button"
+                                  style={{ padding: '2px 8px', fontSize: '10.5px', height: '22px' }}
+                                  onClick={() => handleSelectAllReturnSerials(itemIdx)}
+                                >
+                                  {it.serialIds.length === it.allSerials.length ? 'Deselect All' : 'Select All'}
+                                </button>
+                              </div>
+
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                                {it.allSerials.map(s => {
+                                  const isChecked = it.serialIds.includes(Number(s.id))
+                                  if (s.isReturned) {
+                                    return (
+                                      <div
+                                        key={s.id}
+                                        style={{
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: '5px',
+                                          padding: '5px 9px',
+                                          borderRadius: '5px',
+                                          border: '1px dashed #cbd5e1',
+                                          background: '#f8fafc',
+                                          color: '#94a3b8',
+                                          fontSize: '11px',
+                                          cursor: 'not-allowed',
+                                          userSelect: 'none'
+                                        }}
+                                        title={`Already returned under Credit Note ${s.returnedCreditNoteNo || ''}`}
+                                      >
+                                        <Lock size={12} color="#94a3b8" />
+                                        <code style={{ fontSize: '11px', textDecoration: 'line-through', color: '#94a3b8' }}>
+                                          {s.serial_no}
+                                        </code>
+                                        <span style={{ fontSize: '9.5px', color: '#dc2626', fontWeight: 700 }}>
+                                          (Returned)
+                                        </span>
+                                      </div>
+                                    )
+                                  }
+
+                                  return (
+                                    <div
+                                      key={s.id}
+                                      style={{
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '6px',
+                                        padding: '5px 9px',
+                                        borderRadius: '5px',
+                                        border: isChecked ? '1.5px solid #dc2626' : '1px solid var(--line)',
+                                        background: isChecked ? '#fef2f2' : '#ffffff',
+                                        cursor: 'pointer',
+                                        fontSize: '11.5px',
+                                        userSelect: 'none'
+                                      }}
+                                      onClick={() => toggleReturnSerial(itemIdx, s.id)}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={isChecked}
+                                        readOnly
+                                        style={{ accentColor: '#dc2626', width: '14px', height: '14px', cursor: 'pointer', pointerEvents: 'none' }}
+                                      />
+                                      <code style={{ fontSize: '11.5px', fontWeight: 700, color: isChecked ? '#dc2626' : '#334155' }}>
+                                        {s.serial_no}
+                                      </code>
+                                    </div>
+                                  )
+                                })}
+                              </div>
+                            </div>
+                          ) : (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                              <input
+                                type="number"
+                                min="0"
+                                max={it.maxQty}
+                                style={{ width: '70px', height: '32px', textAlign: 'center' }}
+                                value={it.quantity}
+                                onChange={(e) => handleReturnQtyChange(itemIdx, e.target.value)}
+                              />
+                              <span style={{ fontSize: '11px', color: '#64748b' }}>of {it.maxQty} units</span>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Credit Note Summary Box */}
+            <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '8px', padding: '12px 16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div>
+                <span style={{ fontSize: '11px', color: '#991b1b', textTransform: 'uppercase', fontWeight: 700 }}>Credited Total (Incl. GST)</span>
+                <strong style={{ fontSize: '18px', color: '#dc2626', display: 'block' }}>₹{cnCalculations.grandTotal.toLocaleString('en-IN')}</strong>
+              </div>
+              <div style={{ fontSize: '11px', color: '#7f1d1d', textAlign: 'right' }}>
+                <span>Taxable: ₹{cnCalculations.taxable.toLocaleString('en-IN')}</span> · <span>GST: ₹{cnCalculations.tax.toLocaleString('en-IN')}</span>
+              </div>
+            </div>
+
+            {/* Modal Actions */}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '6px', paddingTop: '10px', borderTop: '1px solid var(--line)' }}>
+              <button type="button" className="secondary-button" onClick={() => setCreditNoteModalInvoice(null)} disabled={savingCn}>Cancel</button>
+              <button type="submit" className="primary-button" style={{ background: '#dc2626' }} disabled={savingCn || cnCalculations.grandTotal === 0}>
+                {savingCn ? 'Issuing…' : 'Issue Credit Note & Restock'}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {/* COLLECT PAYMENT MODAL (USER ACCOUNT LEVEL) */}
+      {paymentModalAccount && (
+        <Modal
+          isOpen={Boolean(paymentModalAccount)}
+          onClose={() => !savingPayment && setPaymentModalAccount(null)}
+          title={`Collect Payment: ${paymentModalAccount.buyerName}`}
+          width="500px"
+        >
+          <form onSubmit={handleSaveAccountPayment} style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+            {paymentFormError && <div className="alert error table-alert">{paymentFormError}</div>}
+
+            <div style={{ background: '#f8fafc', border: '1px solid var(--line)', borderRadius: '8px', padding: '10px 14px', display: 'flex', justifyContent: 'space-between', fontSize: '12px' }}>
+              <div>
+                <span style={{ color: 'var(--muted)' }}>Buyer Account:</span> <strong>{paymentModalAccount.buyerName}</strong>
+                <small className="cell-sub" style={{ display: 'block' }}>{paymentModalAccount.buyerRole}</small>
+              </div>
+              <div style={{ textAlign: 'right' }}>
+                <span style={{ color: 'var(--muted)' }}>Outstanding Due:</span> <strong style={{ color: '#dc2626', display: 'block', fontSize: '14px' }}>₹{paymentModalAccount.totalOutstanding.toLocaleString('en-IN')}</strong>
+              </div>
+            </div>
+
+            <label style={{ display: 'grid', gap: '5px', fontSize: '11px', fontWeight: 700, color: '#334155' }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                Payment Amount (₹) <b style={{ color: '#ef4444', fontSize: '13px' }}>*</b>
+              </span>
+              <input
+                type="number"
+                min="1"
+                step="0.01"
+                required
+                value={paymentForm.amount}
+                onChange={(e) => setPaymentForm({ ...paymentForm, amount: e.target.value })}
+              />
+            </label>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px' }}>
+              <label style={{ display: 'grid', gap: '5px', fontSize: '11px', fontWeight: 700, color: '#334155' }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                  Payment Mode <b style={{ color: '#ef4444', fontSize: '13px' }}>*</b>
+                </span>
+                <select
+                  value={paymentForm.paymentMode}
+                  onChange={(e) => setPaymentForm({ ...paymentForm, paymentMode: e.target.value })}
+                >
+                  <option value="upi">UPI (GPay, PhonePe, Paytm)</option>
+                  <option value="neft">NEFT / RTGS</option>
+                  <option value="imps">IMPS</option>
+                  <option value="cheque">Cheque</option>
+                  <option value="cash">Cash</option>
+                </select>
+              </label>
+
+              <label style={{ display: 'grid', gap: '5px', fontSize: '11px', fontWeight: 700, color: '#334155' }}>
+                <span>Payment Date</span>
+                <input
+                  type="date"
+                  value={paymentForm.paymentDate}
+                  onChange={(e) => setPaymentForm({ ...paymentForm, paymentDate: e.target.value })}
+                />
+              </label>
+            </div>
+
+            <label style={{ display: 'grid', gap: '5px', fontSize: '11px', fontWeight: 700, color: '#334155' }}>
+              <span>Transaction Ref / Cheque #</span>
+              <input
+                type="text"
+                placeholder="e.g. UPI-2026-9812938 or Cheque #8912"
+                value={paymentForm.transactionRef}
+                onChange={(e) => setPaymentForm({ ...paymentForm, transactionRef: e.target.value })}
+              />
+            </label>
+
+            <label style={{ display: 'grid', gap: '5px', fontSize: '11px', fontWeight: 700, color: '#334155' }}>
+              <span>Payment Notes</span>
+              <input
+                type="text"
+                placeholder="Remarks / Receipt note"
+                value={paymentForm.notes}
+                onChange={(e) => setPaymentForm({ ...paymentForm, notes: e.target.value })}
+              />
+            </label>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '8px', paddingTop: '11px', borderTop: '1px solid var(--line)' }}>
+              <button type="button" className="secondary-button" onClick={() => setPaymentModalAccount(null)}>Cancel</button>
+              <button type="submit" className="primary-button" disabled={savingPayment}>
+                {savingPayment ? 'Saving…' : 'Record Payment Voucher'}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {/* USER CHRONOLOGICAL STATEMENT MODAL */}
+      {statementModalAccount && (
+        <Modal
+          isOpen={Boolean(statementModalAccount)}
+          onClose={() => setStatementModalAccount(null)}
+          title={`Ledger Statement: ${statementModalAccount.buyerName}`}
+          width="860px"
+        >
+          <div style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: '14px', maxHeight: '82vh', overflowY: 'auto' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#fafbfc', border: '1px solid var(--line)', padding: '12px 16px', borderRadius: '8px' }}>
+              <div>
+                <strong style={{ fontSize: '14px', color: '#1e293b' }}>{statementModalAccount.buyerName}</strong>
+                <small className="cell-sub" style={{ display: 'block' }}>{statementModalAccount.buyerRole} · {statementModalAccount.buyerPhone}</small>
+              </div>
+              <div style={{ textAlign: 'right' }}>
+                <span style={{ fontSize: '11px', color: 'var(--muted)', textTransform: 'uppercase', fontWeight: 700 }}>Current Outstanding Balance</span>
+                <strong style={{ fontSize: '16px', color: statementModalAccount.totalOutstanding > 0 ? '#dc2626' : '#15803d', display: 'block' }}>
+                  ₹{statementModalAccount.totalOutstanding.toLocaleString('en-IN')}
+                </strong>
+              </div>
+            </div>
+
+            {loadingStatement ? (
+              <div className="table-empty"><span className="spinner" /> Loading statement transactions…</div>
+            ) : !statementData || statementData.transactions.length === 0 ? (
+              <div className="table-empty">No transaction history found for this account.</div>
+            ) : (
+              <div className="table-wrap" style={{ border: '1px solid var(--line)', borderRadius: '8px' }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Date</th>
+                      <th>Reference #</th>
+                      <th>Transaction Type</th>
+                      <th style={{ textAlign: 'right' }}>Debit (Dr)</th>
+                      <th style={{ textAlign: 'right' }}>Credit (Cr)</th>
+                      <th style={{ textAlign: 'right' }}>Running Balance</th>
+                      <th>Details</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {statementData.transactions.map((tx, idx) => (
+                      <tr key={idx}>
+                        <td><small className="cell-sub">{new Date(tx.date).toLocaleDateString('en-IN')}</small></td>
+                        <td>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                            <code style={{ fontSize: '11.5px', fontWeight: 700 }}>{tx.refNo}</code>
+                            {tx.refNo?.startsWith('RCP') && (
+                              <button
+                                type="button"
+                                style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--blue)', padding: '2px' }}
+                                title="View & Print Payment Receipt Voucher"
+                                onClick={() => handleOpenPrintReceipt(tx.refNo)}
+                              >
+                                <Receipt size={13} />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                        <td>
+                          <span className={`role-badge ${tx.type.includes('Debit') || tx.type.includes('Invoice') ? 'rank-4' : 'rank-3'}`}>
+                            {tx.type}
+                          </span>
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          {tx.debit > 0 ? <strong style={{ color: '#dc2626' }}>₹{tx.debit.toLocaleString('en-IN')}</strong> : '—'}
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          {tx.credit > 0 ? <strong style={{ color: '#15803d' }}>₹{tx.credit.toLocaleString('en-IN')}</strong> : '—'}
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          <strong>₹{tx.runningBalance.toLocaleString('en-IN')}</strong>
+                        </td>
+                        <td><small className="cell-sub">{tx.notes}</small></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', borderTop: '1px solid var(--line)', paddingTop: '10px' }}>
+              <button type="button" className="secondary-button" onClick={() => setStatementModalAccount(null)}>
+                Close Statement
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* SERIAL PICKER SUB-MODAL */}
+      {serialPickerItemIndex !== null && (
+        <Modal
+          isOpen={serialPickerItemIndex !== null}
+          onClose={() => setSerialPickerItemIndex(null)}
+          title={editingInvoiceId ? "Select / Update Serials for Line Item" : "Select In-Stock Serials to Transfer"}
+          width="680px"
+        >
+          {(() => {
+            const currentItem = invoiceForm.items[serialPickerItemIndex]
+            const currentProd = meta.products.find(p => String(p.id) === String(currentItem?.productId))
+            const inStockSerials = currentProd?.availableSerials || []
+            const attachedSerials = currentItem?.attachedSerials || []
+
+            // Build map of all serials available for this row:
+            // 1. Attached serials from current invoice
+            // 2. In-stock serials from seller warehouse
+            const allSerialsMap = new Map()
+            attachedSerials.forEach(s => {
+              allSerialsMap.set(Number(s.id), {
+                ...s,
+                id: Number(s.id),
+                isAttached: true,
+                statusLabel: 'Currently on this Bill'
+              })
+            })
+            inStockSerials.forEach(s => {
+              const idNum = Number(s.id)
+              if (!allSerialsMap.has(idNum)) {
+                allSerialsMap.set(idNum, {
+                  ...s,
+                  id: idNum,
+                  isAttached: false,
+                  statusLabel: 'Available in Stock'
+                })
+              }
+            })
+            const selectableSerials = Array.from(allSerialsMap.values())
+            const selectedSet = new Set((currentItem?.serialIds || []).map(Number))
+
+            const toggleSerial = (id) => {
+              const idNum = Number(id)
+              const next = new Set(selectedSet)
+              if (next.has(idNum)) next.delete(idNum)
+              else next.add(idNum)
+              handleItemChange(serialPickerItemIndex, 'serialIds', Array.from(next))
+            }
+
+            const selectAll = () => {
+              handleItemChange(serialPickerItemIndex, 'serialIds', selectableSerials.map(s => s.id))
+            }
+
+            const clearAll = () => {
+              handleItemChange(serialPickerItemIndex, 'serialIds', [])
+            }
+
+            return (
+              <div style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#fafbfc', border: '1px solid var(--line)', padding: '10px 14px', borderRadius: '8px' }}>
+                  <div>
+                    <strong style={{ fontSize: '12.5px', color: '#1e293b' }}>{currentProd?.name}</strong>
+                    <small className="cell-sub" style={{ display: 'block' }}>
+                      {selectableSerials.length} serials selectable ({attachedSerials.length} currently invoiced, {inStockSerials.length} in warehouse stock)
+                    </small>
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <button type="button" className="secondary-button" style={{ padding: '4px 10px', fontSize: '11.5px' }} onClick={selectAll}>Select All</button>
+                    <button type="button" className="secondary-button" style={{ padding: '4px 10px', fontSize: '11.5px' }} onClick={clearAll}>Clear</button>
+                  </div>
+                </div>
+
+                {editingInvoiceId && (
+                  <div style={{ padding: '8px 12px', background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '6px', fontSize: '11px', color: '#166534', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <RotateCcw size={14} color="#16a34a" />
+                    <span><b>Stock Restoration:</b> Deselecting serials or reducing quantity will immediately return those serials back to your available stock upon saving.</span>
+                  </div>
+                )}
+
+                {selectableSerials.length === 0 ? (
+                  <div className="table-empty">
+                    No available serials in your stock for this product! Please inward serials first.
+                  </div>
+                ) : (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: '8px', maxHeight: '300px', overflowY: 'auto', padding: '4px' }}>
+                    {selectableSerials.map(s => {
+                      const isSelected = selectedSet.has(s.id)
+                      return (
+                        <div
+                          key={s.id}
+                          style={{
+                            padding: '8px 12px',
+                            borderRadius: '6px',
+                            border: isSelected ? '1.5px solid #0e62ab' : '1px solid var(--line)',
+                            background: isSelected ? '#f0f9ff' : '#ffffff',
+                            cursor: 'pointer',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '4px',
+                            fontSize: '12px',
+                            transition: 'all 0.15s ease'
+                          }}
+                          onClick={() => toggleSerial(s.id)}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => {}}
+                              style={{ accentColor: 'var(--blue)', width: '16px', height: '16px', cursor: 'pointer' }}
+                            />
+                            <code style={{ fontSize: '11.5px', fontWeight: 700, color: isSelected ? '#0e62ab' : '#334155' }}>
+                              {s.serial_no}
+                            </code>
+                          </div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingLeft: '24px' }}>
+                            <span style={{
+                              fontSize: '9.5px',
+                              padding: '1px 5px',
+                              borderRadius: '4px',
+                              fontWeight: 600,
+                              background: s.isAttached ? '#eff6ff' : '#f1f5f9',
+                              color: s.isAttached ? '#1d4ed8' : '#475569',
+                              border: s.isAttached ? '1px solid #bfdbfe' : '1px solid #e2e8f0'
+                            }}>
+                              {s.statusLabel}
+                            </span>
+                            {s.pallet_no && <span style={{ fontSize: '9px', color: '#94a3b8' }}>Pallet: {s.pallet_no}</span>}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--line)', paddingTop: '11px' }}>
+                  <strong style={{ fontSize: '12.5px', color: '#15803d' }}>
+                    ✓ {selectedSet.size} Serials Picked (Quantity: {selectedSet.size})
+                  </strong>
+                  <button type="button" className="primary-button" onClick={() => setSerialPickerItemIndex(null)}>
+                    Done Selecting
+                  </button>
+                </div>
+              </div>
+            )
+          })()}
+        </Modal>
+      )}
+
+      {/* PRINTABLE GST TAX INVOICE MODAL */}
+      {printInvoiceData && (
+        <Modal
+          isOpen={Boolean(printInvoiceData)}
+          onClose={() => setPrintInvoiceData(null)}
+          title={`Tax Invoice: ${printInvoiceData.invoice.invoice_no}`}
+          width="840px"
+        >
+          <div style={{ padding: '20px', maxHeight: '84vh', overflowY: 'auto' }}>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginBottom: '14px' }}>
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => window.print()}
+              >
+                <Printer size={15} /> Print / Save as PDF
+              </button>
+            </div>
+
+            {/* Printable Tax Invoice Container */}
+            <div className="printable-tax-invoice" style={{ border: '2px solid #1e293b', padding: '24px', background: '#ffffff', color: '#000000', fontFamily: 'Arial, sans-serif' }}>
+              {/* Header */}
+              <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '2px solid #1e293b', paddingBottom: '14px', marginBottom: '14px' }}>
+                <div>
+                  <h2 style={{ margin: '0 0 4px', fontSize: '20px', fontWeight: 800, color: '#0e62ab' }}>DUAK ENERGY PRIVATE LIMITED</h2>
+                  <p style={{ margin: '0', fontSize: '11.5px', color: '#334155' }}>Solar Energy Solutions & EPC Distribution</p>
+                  <p style={{ margin: '2px 0 0', fontSize: '11px', color: '#475569' }}>GSTIN: <b>08AABCD1234E1Z5</b> · State Code: 08 (Rajasthan)</p>
+                  <p style={{ margin: '2px 0 0', fontSize: '11px', color: '#475569' }}>Email: billing@duakenergy.com · Tel: +91 98765 43210</p>
+                </div>
+                <div style={{ textAlign: 'right' }}>
+                  <h3 style={{ margin: '0 0 4px', fontSize: '16px', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '1px' }}>TAX INVOICE</h3>
+                  <p style={{ margin: '0', fontSize: '12px' }}>Invoice No: <b style={{ fontFamily: 'monospace', fontSize: '13px' }}>{printInvoiceData.invoice.invoice_no}</b></p>
+                  <p style={{ margin: '2px 0 0', fontSize: '11.5px' }}>Date: <b>{new Date(printInvoiceData.invoice.invoice_date).toLocaleDateString('en-IN')}</b></p>
+                  <span style={{ display: 'inline-block', marginTop: '4px', padding: '2px 8px', background: '#f0fdf4', border: '1px solid #86efac', color: '#15803d', fontWeight: 800, fontSize: '10.5px', borderRadius: '3px' }}>
+                    {printInvoiceData.invoice.payment_status.toUpperCase()}
+                  </span>
+                </div>
+              </div>
+
+              {/* Bill To & Ship To Details */}
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px', borderBottom: '1px solid #cbd5e1', paddingBottom: '12px', marginBottom: '14px', fontSize: '11.5px' }}>
+                <div style={{ borderRight: '1px solid #e2e8f0', paddingRight: '10px' }}>
+                  <small style={{ fontWeight: 800, textTransform: 'uppercase', color: '#64748b' }}>Billed To:</small>
+                  <p style={{ margin: '4px 0 0', fontSize: '13px', fontWeight: 800 }}>{printInvoiceData.invoice.buyerDisplayName}</p>
+                  <p style={{ margin: '2px 0 0', color: '#475569' }}>Contact: {printInvoiceData.invoice.buyerDisplayPhone || 'N/A'}</p>
+                  <p style={{ margin: '2px 0 0', color: '#475569' }}>Type: {printInvoiceData.invoice.buyer_type === 'client' ? 'End-User Client Site' : `Downline ${printInvoiceData.invoice.buyer_role || 'Partner'}`}</p>
+                  <p style={{ margin: '2px 0 0', color: '#475569' }}>Address: {printInvoiceData.invoice.buyerDisplayAddress}</p>
+                </div>
+                <div>
+                  <small style={{ fontWeight: 800, textTransform: 'uppercase', color: '#64748b' }}>Sold & Dispatched By:</small>
+                  <p style={{ margin: '4px 0 0', fontSize: '13px', fontWeight: 800 }}>{printInvoiceData.invoice.seller_name}</p>
+                  <p style={{ margin: '2px 0 0', color: '#475569' }}>Role: {printInvoiceData.invoice.seller_role}</p>
+                  <p style={{ margin: '2px 0 0', color: '#475569' }}>Phone: {printInvoiceData.invoice.seller_phone}</p>
+                </div>
+              </div>
+
+              {/* Items Table */}
+              <table style={{ width: '100%', borderCollapse: 'collapse', marginBottom: '14px', fontSize: '11px' }}>
+                <thead>
+                  <tr style={{ background: '#f1f5f9', borderBottom: '1.5px solid #1e293b' }}>
+                    <th style={{ padding: '6px 8px', textAlign: 'left', width: '30px' }}>#</th>
+                    <th style={{ padding: '6px 8px', textAlign: 'left' }}>Product / Equipment Description</th>
+                    <th style={{ padding: '6px 8px', textAlign: 'center', width: '70px' }}>HSN</th>
+                    <th style={{ padding: '6px 8px', textAlign: 'center', width: '60px' }}>Qty</th>
+                    <th style={{ padding: '6px 8px', textAlign: 'right', width: '80px' }}>Rate (₹)</th>
+                    <th style={{ padding: '6px 8px', textAlign: 'center', width: '50px' }}>GST</th>
+                    <th style={{ padding: '6px 8px', textAlign: 'right', width: '90px' }}>Amount (₹)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {printInvoiceData.items.map((it, idx) => (
+                    <tr key={it.id} style={{ borderBottom: '1px solid #e2e8f0' }}>
+                      <td style={{ padding: '6px 8px' }}>{idx + 1}</td>
+                      <td style={{ padding: '6px 8px' }}>
+                        <b>{it.product_name}</b>
+                        {it.serials && it.serials.length > 0 && (
+                          <div style={{ marginTop: '3px', fontSize: '9.5px', color: '#0e62ab', display: 'flex', flexWrap: 'wrap', gap: '3px' }}>
+                            <span style={{ color: '#475569', fontWeight: 700 }}>Serials:</span>
+                            {it.serials.map(s => (
+                              <span key={s.id} style={{ background: '#f0f9ff', border: '1px solid #bae6fd', padding: '0 4px', borderRadius: '2px', fontFamily: 'monospace' }}>
+                                {s.serial_no}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </td>
+                      <td style={{ padding: '6px 8px', textAlign: 'center', fontFamily: 'monospace' }}>{it.hsn_code || '8541'}</td>
+                      <td style={{ padding: '6px 8px', textAlign: 'center' }}><b>{it.quantity}</b> {it.unit_label}</td>
+                      <td style={{ padding: '6px 8px', textAlign: 'right' }}>₹{it.unitPrice.toLocaleString('en-IN')}</td>
+                      <td style={{ padding: '6px 8px', textAlign: 'center' }}>{it.gstRate}%</td>
+                      <td style={{ padding: '6px 8px', textAlign: 'right' }}><b>₹{it.totalAmount.toLocaleString('en-IN')}</b></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+
+              {/* Totals Calculation Breakdown */}
+              <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '14px', borderTop: '1.5px solid #1e293b', paddingTop: '10px' }}>
+                <div style={{ fontSize: '10.5px', color: '#475569' }}>
+                  <b style={{ color: '#000' }}>Bank & Payment Details:</b>
+                  <p style={{ margin: '2px 0 0' }}>Bank: HDFC Bank Ltd · A/c: 50200089123849</p>
+                  <p style={{ margin: '1px 0 0' }}>IFSC: HDFC0001234 · Branch: Jaipur Central</p>
+                  <p style={{ margin: '1px 0 0' }}>UPI ID: duakenergy@hdfcbank</p>
+                  <p style={{ margin: '6px 0 0', fontStyle: 'italic' }}>{printInvoiceData.invoice.terms_and_conditions}</p>
+                </div>
+
+                <div style={{ fontSize: '11.5px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>Taxable Value:</span>
+                    <span>₹{printInvoiceData.invoice.taxableAmount.toLocaleString('en-IN')}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>CGST:</span>
+                    <span>₹{printInvoiceData.invoice.cgstAmount.toLocaleString('en-IN')}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>SGST:</span>
+                    <span>₹{printInvoiceData.invoice.sgstAmount.toLocaleString('en-IN')}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '2px solid #1e293b', paddingTop: '4px', fontSize: '14px', fontWeight: 800 }}>
+                    <span>Total Amount (INR):</span>
+                    <span style={{ color: '#0e62ab' }}>₹{printInvoiceData.invoice.grandTotal.toLocaleString('en-IN')}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: '#15803d' }}>
+                    <span>Amount Paid:</span>
+                    <span>₹{printInvoiceData.invoice.paidAmount.toLocaleString('en-IN')}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: '#dc2626', fontWeight: 700 }}>
+                    <span>Balance Due:</span>
+                    <span>₹{printInvoiceData.invoice.balanceAmount.toLocaleString('en-IN')}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Signatures */}
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '30px', paddingTop: '20px', borderTop: '1px solid #cbd5e1', fontSize: '11px' }}>
+                <div>
+                  <p style={{ margin: 0, color: '#64748b' }}>Customer Signature / Seal</p>
+                </div>
+                <div style={{ textAlign: 'right' }}>
+                  <p style={{ margin: 0, fontWeight: 700 }}>For DUAK ENERGY PRIVATE LIMITED</p>
+                  <br /><br />
+                  <p style={{ margin: 0, color: '#64748b' }}>Authorized Signatory</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* CUSTOM THEME ALERT MODAL */}
+      {customAlert && (
+        <Modal
+          isOpen={Boolean(customAlert)}
+          onClose={() => setCustomAlert(null)}
+          title={customAlert.title || 'Notification'}
+          width="440px"
+        >
+          <div style={{ padding: '20px 24px', display: 'flex', flexDirection: 'column', gap: '16px', alignItems: 'center', textAlign: 'center' }}>
+            <div
+              style={{
+                width: '54px',
+                height: '54px',
+                borderRadius: '50%',
+                background: customAlert.type === 'error' ? '#fef2f2' : customAlert.type === 'success' ? '#f0fdf4' : '#eff6ff',
+                color: customAlert.type === 'error' ? '#dc2626' : customAlert.type === 'success' ? '#16a34a' : 'var(--blue)',
+                display: 'grid',
+                placeItems: 'center',
+                boxShadow: customAlert.type === 'error' ? '0 0 0 8px #fee2e2' : '0 0 0 8px #e0f2fe'
+              }}
+            >
+              {customAlert.type === 'error' ? (
+                <AlertCircle size={28} />
+              ) : customAlert.type === 'success' ? (
+                <CheckCircle2 size={28} />
+              ) : (
+                <FileText size={28} />
+              )}
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 800, color: '#1e293b' }}>
+                {customAlert.title}
+              </h3>
+              <p style={{ margin: 0, fontSize: '13px', color: '#64748b', lineHeight: 1.5 }}>
+                {customAlert.message}
+              </p>
+            </div>
+
+            <div style={{ width: '100%', marginTop: '8px' }}>
+              <button
+                type="button"
+                className="primary-button"
+                style={{ width: '100%', height: '38px', fontSize: '13px' }}
+                onClick={() => setCustomAlert(null)}
+              >
+                Acknowledge & Close
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* THEME-BASED SENSITIVE ACTION CONFIRMATION MODAL */}
+      {confirmModal && (
+        <Modal
+          isOpen={Boolean(confirmModal)}
+          onClose={() => setConfirmModal(null)}
+          title={confirmModal.title}
+          width="460px"
+        >
+          <div style={{ padding: '20px 24px', display: 'flex', flexDirection: 'column', gap: '16px', textAlign: 'center', alignItems: 'center' }}>
+            <div
+              style={{
+                width: '54px',
+                height: '54px',
+                borderRadius: '50%',
+                background: confirmModal.confirmStyle?.background === '#dc2626' ? '#fef2f2' : '#eff6ff',
+                color: confirmModal.confirmStyle?.background === '#dc2626' ? '#dc2626' : 'var(--blue)',
+                display: 'grid',
+                placeItems: 'center',
+                boxShadow: confirmModal.confirmStyle?.background === '#dc2626' ? '0 0 0 8px #fee2e2' : '0 0 0 8px #e0f2fe'
+              }}
+            >
+              <AlertCircle size={28} />
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 800, color: '#1e293b' }}>
+                {confirmModal.title}
+              </h3>
+              <p style={{ margin: 0, fontSize: '13px', color: '#64748b', lineHeight: 1.5 }}>
+                {confirmModal.message}
+              </p>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', width: '100%', marginTop: '8px' }}>
+              <button
+                type="button"
+                className="secondary-button"
+                style={{ width: '100%', height: '38px', fontSize: '13px' }}
+                onClick={() => setConfirmModal(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                style={{ width: '100%', height: '38px', fontSize: '13px', ...confirmModal.confirmStyle }}
+                onClick={() => {
+                  const onConfirm = confirmModal.onConfirm
+                  setConfirmModal(null)
+                  if (onConfirm) onConfirm()
+                }}
+              >
+                {confirmModal.confirmText || 'Confirm'}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* PRINTABLE OFFICIAL PAYMENT RECEIPT MODAL */}
+      {printReceiptData && (
+        <Modal
+          isOpen={Boolean(printReceiptData)}
+          onClose={() => setPrintReceiptData(null)}
+          title={`Payment Receipt: ${printReceiptData.receiptNo}`}
+          width="740px"
+        >
+          <div style={{ padding: '20px', maxHeight: '84vh', overflowY: 'auto' }}>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginBottom: '14px' }}>
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => window.print()}
+              >
+                <Printer size={15} /> Print / Save PDF Receipt
+              </button>
+            </div>
+
+            {/* Printable Receipt Voucher Container */}
+            <div className="printable-tax-invoice" style={{ border: '2px solid #1e293b', padding: '24px', background: '#ffffff', color: '#000000', fontFamily: 'Arial, sans-serif' }}>
+              {/* Header */}
+              <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '2px solid #1e293b', paddingBottom: '14px', marginBottom: '14px' }}>
+                <div>
+                  <h2 style={{ margin: '0 0 4px', fontSize: '19px', fontWeight: 800, color: '#0e62ab' }}>DUAK ENERGY PRIVATE LIMITED</h2>
+                  <p style={{ margin: '0', fontSize: '11px', color: '#334155' }}>Solar Energy EPC Solutions & Distribution</p>
+                  <p style={{ margin: '2px 0 0', fontSize: '10.5px', color: '#475569' }}>GSTIN: <b>08AABCD1234E1Z5</b> · Jaipur, Rajasthan</p>
+                  <p style={{ margin: '2px 0 0', fontSize: '10.5px', color: '#475569' }}>Email: billing@duakenergy.com · Tel: +91 98765 43210</p>
+                </div>
+                <div style={{ textAlign: 'right' }}>
+                  <h3 style={{ margin: '0 0 4px', fontSize: '15px', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.8px', color: '#15803d' }}>
+                    PAYMENT RECEIPT
+                  </h3>
+                  <p style={{ margin: '0', fontSize: '12px' }}>Receipt No: <b style={{ fontFamily: 'monospace', fontSize: '13px', color: '#0f172a' }}>{printReceiptData.receiptNo}</b></p>
+                  <p style={{ margin: '2px 0 0', fontSize: '11px' }}>Date: <b>{new Date(printReceiptData.receiptDate).toLocaleDateString('en-IN')}</b></p>
+                  <span style={{ display: 'inline-block', marginTop: '4px', padding: '2px 8px', background: '#f0fdf4', border: '1px solid #86efac', color: '#15803d', fontWeight: 800, fontSize: '10.5px', borderRadius: '3px' }}>
+                    PAYMENT RECEIVED
+                  </span>
+                </div>
+              </div>
+
+              {/* Receipt Body Details */}
+              <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '6px', padding: '14px', marginBottom: '14px', fontSize: '12px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: '#64748b' }}>Received With Thanks From:</span>
+                  <strong style={{ fontSize: '13px', color: '#0f172a' }}>{printReceiptData.buyerName} ({printReceiptData.buyerRole})</strong>
+                </div>
+                {printReceiptData.buyerPhone && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span style={{ color: '#64748b' }}>Contact Phone:</span>
+                    <span>{printReceiptData.buyerPhone}</span>
+                  </div>
+                )}
+                <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px dashed #cbd5e1', paddingTop: '6px' }}>
+                  <span style={{ color: '#64748b' }}>Payment Mode:</span>
+                  <strong style={{ textTransform: 'uppercase' }}>{printReceiptData.paymentMode} {printReceiptData.transactionRef ? `(${printReceiptData.transactionRef})` : ''}</strong>
+                </div>
+                {printReceiptData.notes && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span style={{ color: '#64748b' }}>Remarks / Notes:</span>
+                    <span style={{ fontStyle: 'italic' }}>{printReceiptData.notes}</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Amount Box */}
+              <div style={{ background: '#f0fdf4', border: '1.5px solid #86efac', borderRadius: '6px', padding: '12px 16px', marginBottom: '14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div>
+                  <span style={{ fontSize: '10.5px', color: '#166534', textTransform: 'uppercase', fontWeight: 800 }}>Amount Received in Words:</span>
+                  <strong style={{ display: 'block', fontSize: '12px', color: '#15803d', marginTop: '2px' }}>
+                    {numberToWords(printReceiptData.amount)}
+                  </strong>
+                </div>
+                <div style={{ textAlign: 'right' }}>
+                  <span style={{ fontSize: '10.5px', color: '#166534', textTransform: 'uppercase', fontWeight: 800 }}>Amount Received</span>
+                  <strong style={{ display: 'block', fontSize: '18px', color: '#15803d' }}>
+                    ₹{Number(printReceiptData.amount).toLocaleString('en-IN')}
+                  </strong>
+                </div>
+              </div>
+
+              {/* Invoices Allocated Breakdown */}
+              {printReceiptData.appliedInvoices && printReceiptData.appliedInvoices.length > 0 && (
+                <div style={{ marginBottom: '14px' }}>
+                  <span style={{ fontSize: '11px', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.8px', color: '#334155', display: 'block', marginBottom: '6px' }}>
+                    Invoice Allocation Schedule
+                  </span>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '11px' }}>
+                    <thead>
+                      <tr style={{ background: '#f1f5f9', borderBottom: '1px solid #cbd5e1' }}>
+                        <th style={{ padding: '6px 8px', textAlign: 'left' }}>Invoice No</th>
+                        <th style={{ padding: '6px 8px', textAlign: 'right' }}>Applied Amount (₹)</th>
+                        <th style={{ padding: '6px 8px', textAlign: 'right' }}>Remaining Balance (₹)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {printReceiptData.appliedInvoices.map((inv, idx) => (
+                        <tr key={idx} style={{ borderBottom: '1px solid #e2e8f0' }}>
+                          <td style={{ padding: '6px 8px', fontFamily: 'monospace', fontWeight: 700 }}>{inv.invoiceNo}</td>
+                          <td style={{ padding: '6px 8px', textAlign: 'right', color: '#15803d', fontWeight: 700 }}>₹{Number(inv.amount).toLocaleString('en-IN')}</td>
+                          <td style={{ padding: '6px 8px', textAlign: 'right' }}>₹{Number(inv.currentBalance ?? inv.remainingInvoiceBalance ?? 0).toLocaleString('en-IN')}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {/* Remaining Outstanding Balance */}
+              {printReceiptData.remainingOutstanding !== undefined && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px solid #cbd5e1', paddingTop: '8px', fontSize: '11.5px', marginBottom: '20px' }}>
+                  <span style={{ color: '#64748b' }}>Account Net Outstanding Balance Remaining:</span>
+                  <strong style={{ color: printReceiptData.remainingOutstanding > 0 ? '#dc2626' : '#15803d' }}>
+                    ₹{Number(printReceiptData.remainingOutstanding).toLocaleString('en-IN')}
+                  </strong>
+                </div>
+              )}
+
+              {/* Signatures */}
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '24px', paddingTop: '16px', borderTop: '1px solid #cbd5e1', fontSize: '10.5px' }}>
+                <div>
+                  <p style={{ margin: 0, color: '#64748b' }}>Received By: {printReceiptData.sellerName || 'System Admin'} ({printReceiptData.sellerRole || 'Admin'})</p>
+                </div>
+                <div style={{ textAlign: 'right' }}>
+                  <p style={{ margin: 0, fontWeight: 700 }}>For DUAK ENERGY PRIVATE LIMITED</p>
+                  <br /><br />
+                  <p style={{ margin: 0, color: '#64748b' }}>Authorized Cashier / Signatory</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </Modal>
+      )}
+    </section>
+  )
+}
