@@ -23,6 +23,7 @@ import {
 import { api } from "../api/client";
 import Modal from "./Modal";
 import { fromDateTimeLocalToUtcIso } from "../utils/dateTime";
+import { compressImageUnderLimit, isImageFile, MAX_UPLOAD_IMAGE_BYTES } from "../utils/fileCompression";
 
 const priorityOptions = [
   {
@@ -161,19 +162,21 @@ export default function CreateTicketModal({ meta = {}, onClose, onCreated }) {
   const subCategories = selectedCategoryObj?.subCategories || [];
 
   // File selection handler
-  const handleFileChange = (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const handleFileChange = async (e) => {
+    const rawFile = e.target.files?.[0];
+    if (!rawFile) return;
 
-    if (file.size > 10 * 1024 * 1024) {
-      setError("File size exceeds 10MB limit");
+    const allowedTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/jpg', 'application/pdf'];
+    if (rawFile.type && !allowedTypes.includes(rawFile.type.toLowerCase())) {
+      setError("Only PDF, JPG, PNG or WEBP documents are allowed");
       if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
 
-    const allowedTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/jpg', 'application/pdf'];
-    if (file.type && !allowedTypes.includes(file.type.toLowerCase())) {
-      setError("Only PDF, JPG, PNG or WEBP documents are allowed");
+    const isImg = isImageFile(rawFile);
+    const file = isImg ? await compressImageUnderLimit(rawFile, MAX_UPLOAD_IMAGE_BYTES) : rawFile;
+    if (file.size > MAX_UPLOAD_IMAGE_BYTES) {
+      setError("File size must be under 2MB limit");
       if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }

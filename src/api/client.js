@@ -1,3 +1,5 @@
+import { compressFormDataFiles } from '../utils/fileCompression'
+
 const API_URL = import.meta.env.VITE_API_URL || '/api'
 let accessToken = localStorage.getItem('duak_token') || null
 let refreshPromise = null
@@ -47,9 +49,9 @@ async function request(path, options = {}, retry = true) {
     inFlightGets.clear()
   }
   const token = getAccessToken()
-  const body = (options.body && typeof options.body === 'object' && !isFormData)
-    ? JSON.stringify(options.body)
-    : options.body
+  const body = isFormData
+    ? await compressFormDataFiles(options.body)
+    : (options.body && typeof options.body === 'object' ? JSON.stringify(options.body) : options.body)
   const response = await fetch(`${API_URL}${path}`, {
     cache: 'no-store',
     ...options,
